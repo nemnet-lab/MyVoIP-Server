@@ -254,6 +254,26 @@ func (c *Client) ReloadModule(ctx context.Context, name string) error {
 	return c.do(ctx, http.MethodPut, "/asterisk/modules/"+url.PathEscape(name), nil, nil)
 }
 
+// Version は Asterisk が名乗る版（例 22.12.0）。
+func (c *Client) Version(ctx context.Context) (string, error) {
+	var out struct {
+		System struct {
+			Version string `json:"version"`
+		} `json:"system"`
+	}
+	err := c.do(ctx, http.MethodGet, "/asterisk/info", url.Values{"only": {"system"}}, &out)
+	return out.System.Version, err
+}
+
+// GlobalVar はグローバル変数の値（なければ空）。
+func (c *Client) GlobalVar(ctx context.Context, name string) (string, error) {
+	var out struct {
+		Value string `json:"value"`
+	}
+	err := c.do(ctx, http.MethodGet, "/asterisk/variable", url.Values{"variable": {name}}, &out)
+	return out.Value, err
+}
+
 // Ping は接続確認（/asterisk/info）。
 func (c *Client) Ping(ctx context.Context) error {
 	return c.do(ctx, http.MethodGet, "/asterisk/info", nil, nil)

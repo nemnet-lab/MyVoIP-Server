@@ -465,16 +465,17 @@ func (p *Postgres) SetUserPBX(ctx context.Context, id, host string, port int) er
 // --- Web 管理画面：ログイン状態
 
 func (p *Postgres) CreateWebSession(ctx context.Context, s WebSession) error {
-	_, err := p.pool.Exec(ctx, `INSERT INTO web_sessions(hash, user_id, csrf, expires_at) VALUES ($1,$2,$3,$4)`, s.Hash, s.UserID, s.CSRF, s.ExpiresAt)
+	_, err := p.pool.Exec(ctx, `INSERT INTO web_sessions(hash, user_id, csrf, expires_at, discord_token_enc) VALUES ($1,$2,$3,$4,$5)`,
+		s.Hash, s.UserID, s.CSRF, s.ExpiresAt, s.DiscordTokenEnc)
 	return err
 }
 
 func (p *Postgres) GetWebSession(ctx context.Context, hash string) (WebSession, error) {
 	var s WebSession
 	err := p.pool.QueryRow(ctx, `
-		SELECT hash, user_id, csrf, expires_at, created_at, COALESCE(support_user_id, ''), support_expires_at
+		SELECT hash, user_id, csrf, expires_at, created_at, COALESCE(support_user_id, ''), support_expires_at, discord_token_enc
 		FROM web_sessions WHERE hash=$1`, hash).
-		Scan(&s.Hash, &s.UserID, &s.CSRF, &s.ExpiresAt, &s.CreatedAt, &s.SupportUserID, &s.SupportExpiresAt)
+		Scan(&s.Hash, &s.UserID, &s.CSRF, &s.ExpiresAt, &s.CreatedAt, &s.SupportUserID, &s.SupportExpiresAt, &s.DiscordTokenEnc)
 	return s, notFound(err)
 }
 

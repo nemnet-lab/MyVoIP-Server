@@ -8,8 +8,17 @@
 	tls /certs/fullchain.pem /certs/privkey.pem
 	encode zstd gzip
 	reverse_proxy myvoip:8080
+	# クエリー文字列には登録コード（/enroll?code=…）や Discord の認可コードが入るので、ログでは伏せる
 	log {
 		output stdout
-		format json
+		format filter {
+			wrap json
+			fields {
+				request>uri query {
+					replace code REDACTED
+					replace state REDACTED
+				}
+			}
+		}
 	}
 }

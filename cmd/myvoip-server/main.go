@@ -29,6 +29,7 @@ import (
 	"github.com/nemnet-lab/MyVoIP-Server/internal/api"
 	"github.com/nemnet-lab/MyVoIP-Server/internal/apns"
 	"github.com/nemnet-lab/MyVoIP-Server/internal/ari"
+	"github.com/nemnet-lab/MyVoIP-Server/internal/astver"
 	"github.com/nemnet-lab/MyVoIP-Server/internal/calls"
 	"github.com/nemnet-lab/MyVoIP-Server/internal/config"
 	"github.com/nemnet-lab/MyVoIP-Server/internal/qr"
@@ -155,7 +156,19 @@ func serve(log *slog.Logger) error {
 				return err
 			}
 		}
+		var asterisk func(ctx context.Context) astver.Status
+		if cfg.RelayEnabled {
+			// 中継用 Asterisk の版と、公開されている最新版（管理画面に表示する）
+			releasesURL := ""
+			if cfg.AsteriskUpdateCheck {
+				releasesURL = astver.DefaultReleasesURL
+			}
+			checker := astver.NewChecker(releasesURL, log)
+			go checker.Run(ctx)
+			asterisk = func(ctx context.Context) astver.Status { return checker.Status(ctx, ariClient) }
+		}
 		webServer, err := web.New(db, box, web.Config{
+			Asterisk:  asterisk,
 			PublicURL: cfg.PublicURL, EnrollmentCodeTTL: cfg.EnrollmentCodeTTL, Relay: cfg.RelayEnabled, Web: cfg.Web,
 			EndpointState: func(ctx context.Context, resource string) (string, error) {
 				return ariClient.EndpointState(ctx, "PJSIP", resource)
@@ -187,6 +200,7 @@ func serve(log *slog.Logger) error {
 		Addr:              cfg.Listen,
 		Handler:           apiServer.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       2 * time.Minute,
 	}
 	go func() {
 		<-ctx.Done()

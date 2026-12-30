@@ -7,10 +7,25 @@
 # 詳しくは README.md を参照。
 #
 # 外部に直接公開しない LAN・VPN 内での利用を前提に、HTTP（MYVOIP_TLS=off）も選べる。
+
+# ログはホストの journald に送る（Docker 自身のログの持ち方では、期間で消せないため）。
+# 保存期間と容量の上限は journald の設定で決める：deploy/journald-myvoip.conf（3か月・1GB）を
+# /etc/systemd/journald.conf.d/ に置く（README の「ログ」を参照）。docker compose logs はそのまま使える
+x-logging: &logging
+  driver: journald
+  options:
+    tag: "myvoip/{{.Name}}"
+
+# 権限を増やせないようにする（setuid したプログラムなどで権限を得られない）
+x-security: &security
+  - no-new-privileges:true
+
 services:
   db:
     image: postgres:17-alpine
     restart: unless-stopped
+    logging: *logging
+    security_opt: *security
     environment:
       POSTGRES_DB: myvoip
       POSTGRES_USER: myvoip
@@ -27,6 +42,13 @@ services:
     build: .
     image: myvoip-server:latest
     restart: unless-stopped
+    logging: *logging
+    security_opt: *security
+    # 書き込むのは中継用 Asterisk の設定の共有ボリュームだけ
+    read_only: true
+    cap_drop: [ALL]
+    tmpfs:
+      - /tmp
     env_file: .env
     environment:
       DATABASE_URL: postgres://myvoip:${DB_PASSWORD}@db:5432/myvoip?sslmode=disable
@@ -56,6 +78,8 @@ services:
     build: ./asterisk
     image: myvoip-asterisk:latest
     restart: unless-stopped
+    logging: *logging
+    security_opt: *security
     network_mode: host
     environment:
       ARI_USER: ${ARI_USER:-myvoip}
@@ -74,6 +98,8 @@ services:
     profiles: ["caddy"]
     image: caddy:2-alpine
     restart: unless-stopped
+    logging: *logging
+    security_opt: *security
     ports:
       - "${HTTP_PORT:-80}:80"
       - "${HTTPS_PORT:-443}:443"
@@ -88,6 +114,8 @@ services:
     profiles: ["nginx"]
     image: nginx:stable-alpine
     restart: unless-stopped
+    logging: *logging
+    security_opt: *security
     ports:
       - "${HTTP_PORT:-80}:80"
       - "${HTTPS_PORT:-443}:443"
