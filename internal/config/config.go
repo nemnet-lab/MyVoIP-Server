@@ -47,6 +47,8 @@ type Config struct {
 
 	// 中継モード：VoIP Push サーバー内の Asterisk が MikoPBX に内線として登録し、iPhone はその Asterisk に登録する
 	RelayEnabled bool
+	// AsteriskUpdateCheck は、中継用 Asterisk の最新版を公式のリリース一覧で確かめるか（管理画面に表示する）
+	AsteriskUpdateCheck bool
 	// RelayConfigDir は中継用 Asterisk の設定（pjsip_myvoip.conf）を書き出すディレクトリ
 	RelayConfigDir string
 	// UpstreamSIPHost / Port は既定の PBX の SIP の接続先（中継用 Asterisk から見たアドレス）。
@@ -71,6 +73,10 @@ type WebConfig struct {
 	DiscordGuildID string
 	// DiscordRoleIDs を指定すると、そのロールのどれかを持つメンバーだけがログインできる
 	DiscordRoleIDs []string
+	// DiscordBotToken を指定すると、メンバーとロールの確認を Bot として行う（利用者のトークンを保存しない）
+	DiscordBotToken string
+	// RecheckInterval は、ログインの条件を確かめた結果を使い回す時間（0 なら要求のたびに Discord に問い合わせる）
+	RecheckInterval time.Duration
 	// AllowedUserIDs はギルドに関係なくログインできる Discord ユーザー ID
 	AllowedUserIDs []string
 	// AdminIDs は管理者の Discord ユーザー ID（常にログインでき、管理画面を使える）
@@ -147,17 +153,20 @@ func Load(requireRuntime bool) (Config, error) {
 
 		TestCallSound: env("TEST_CALL_SOUND", "sound:vm-intro"),
 
-		RelayEnabled:    strings.EqualFold(env("RELAY_ENABLED", "false"), "true"),
-		RelayConfigDir:  env("RELAY_CONFIG_DIR", "/srv/asterisk-myvoip"),
-		UpstreamSIPHost: env("UPSTREAM_SIP_HOST", ""),
-		UpstreamSIPPort: envInt("UPSTREAM_SIP_PORT", 5060),
-		APNSEndpoint:    strings.TrimRight(env("APNS_ENDPOINT", ""), "/"),
+		RelayEnabled:        strings.EqualFold(env("RELAY_ENABLED", "false"), "true"),
+		AsteriskUpdateCheck: !strings.EqualFold(env("ASTERISK_UPDATE_CHECK", "true"), "false"),
+		RelayConfigDir:      env("RELAY_CONFIG_DIR", "/srv/asterisk-myvoip"),
+		UpstreamSIPHost:     env("UPSTREAM_SIP_HOST", ""),
+		UpstreamSIPPort:     envInt("UPSTREAM_SIP_PORT", 5060),
+		APNSEndpoint:        strings.TrimRight(env("APNS_ENDPOINT", ""), "/"),
 	}
 
 	c.Web = WebConfig{
 		DiscordClientID:     env("DISCORD_CLIENT_ID", ""),
 		DiscordClientSecret: env("DISCORD_CLIENT_SECRET", ""),
 		DiscordGuildID:      env("DISCORD_GUILD_ID", ""),
+		DiscordBotToken:     env("DISCORD_BOT_TOKEN", ""),
+		RecheckInterval:     time.Duration(envInt("DISCORD_RECHECK_SECONDS", 10)) * time.Second,
 		DiscordRoleIDs:      list(env("DISCORD_ROLE_IDS", "")),
 		AllowedUserIDs:      list(env("DISCORD_ALLOWED_USER_IDS", "")),
 		AdminIDs:            list(env("MYVOIP_ADMIN_DISCORD_IDS", "")),
@@ -246,6 +255,9 @@ func Load(requireRuntime bool) (Config, error) {
 		}
 		if c.Web.MOHMaxDuration < 10*time.Second || c.Web.MOHMaxDuration > 20*time.Minute {
 			errs = append(errs, "MYVOIP_MOH_MAX_SECONDS must be between 10 and 1200")
+		}
+		if c.Web.RecheckInterval < 0 || c.Web.RecheckInterval > 10*time.Minute {
+			errs = append(errs, "DISCORD_RECHECK_SECONDS must be between 0 and 600")
 		}
 		if c.Web.DiscordGuildID == "" && len(c.Web.DiscordRoleIDs) > 0 {
 			errs = append(errs, "DISCORD_ROLE_IDS requires DISCORD_GUILD_ID")

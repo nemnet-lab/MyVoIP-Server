@@ -179,8 +179,14 @@ func renderExtension(out *strings.Builder, e store.Extension, box *secret.Box, o
 	// 認証なしのエンドポイントなので、ほかの利用者がユーザー名をまねて着信させられないようにする）
 	fmt.Fprintf(&b, "[%s]\ntype=endpoint\ntransport=transport-udp\ncontext=from-pbx\ndisallow=all\nallow=alaw,ulaw\n"+
 		"outbound_auth=%s-auth\naors=%s\nfrom_user=%s\nfrom_domain=%s\ndirect_media=no\nrtp_symmetric=yes\n"+
-		"force_rport=yes\nrewrite_contact=yes\ndtmf_mode=rfc4733\nidentify_by=ip\nset_var=MYVOIP_EXT=%s\n\n",
+		"force_rport=yes\nrewrite_contact=yes\ndtmf_mode=rfc4733\nidentify_by=ip\nset_var=MYVOIP_EXT=%s\n",
 		up, up, up, e.SIPUsername, upstream.Host, e.Number)
+	// このエンドポイントは認証なしで、line パラメーターだけで着信を受け付ける。line を言い当てた第三者が
+	// 着信を作れないよう、送信元をこの内線の PBX のアドレスだけに絞る（PBX が IP アドレスのとき）
+	if addr, err := netip.ParseAddr(upstream.Host); err == nil {
+		fmt.Fprintf(&b, "deny=0.0.0.0/0.0.0.0\ndeny=::/0\npermit=%s\n", netip.PrefixFrom(addr, addr.BitLen()))
+	}
+	b.WriteString("\n")
 	fmt.Fprintf(&b, "[%s]\ntype=registration\ntransport=transport-udp\noutbound_auth=%s-auth\nserver_uri=%s\n"+
 		"client_uri=sip:%s@%s\ncontact_user=%s\nexpiration=300\nretry_interval=30\nforbidden_retry_interval=120\n"+
 		"fatal_retry_interval=120\nmax_retries=1000000\nauth_rejection_permanent=no\nline=yes\nendpoint=%s\n",

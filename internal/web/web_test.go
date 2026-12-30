@@ -17,10 +17,12 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/nemnet-lab/MyVoIP-Server/internal/api"
+	"github.com/nemnet-lab/MyVoIP-Server/internal/astver"
 	"github.com/nemnet-lab/MyVoIP-Server/internal/config"
 	"github.com/nemnet-lab/MyVoIP-Server/internal/relay"
 	"github.com/nemnet-lab/MyVoIP-Server/internal/secret"
@@ -31,6 +33,17 @@ import (
 type fakeDiscord struct {
 	// members はギルドのメンバーとロール
 	members map[string][]string
+	mu      sync.Mutex
+	// down は Discord が確認に応じない状態（回数制限など）
+	down bool
+	// userChecks / botChecks は、利用者のトークン・Bot でメンバーを確かめた回数
+	userChecks, botChecks int
+}
+
+func (f *fakeDiscord) set(change func(*fakeDiscord)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	change(f)
 }
 
 func (f *fakeDiscord) handler(t *testing.T) http.Handler {
@@ -53,7 +66,30 @@ func (f *fakeDiscord) handler(t *testing.T) http.Handler {
 		id := user(r)
 		_ = json.NewEncoder(w).Encode(map[string]string{"id": id, "username": id + "_name", "global_name": "Name " + id})
 	})
+	// Bot としての確認（DISCORD_BOT_TOKEN を設定した構成）
+	mux.HandleFunc("GET /guilds/{guild}/members/{id}", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.botChecks++
+		if r.Header.Get("Authorization") != "Bot bot-token" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		roles, ok := f.members[r.PathValue("id")]
+		if !ok || r.PathValue("guild") != "guild-1" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"roles": roles})
+	})
 	mux.HandleFunc("GET /users/@me/guilds/{guild}/member", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.userChecks++
+		if f.down {
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
 		roles, ok := f.members[user(r)]
 		if !ok || r.PathValue("guild") != "guild-1" {
 			w.WriteHeader(http.StatusNotFound)
@@ -65,17 +101,22 @@ func (f *fakeDiscord) handler(t *testing.T) http.Handler {
 }
 
 type harness struct {
-	t     *testing.T
-	st    *store.Memory
-	box   *secret.Box
-	web   http.Handler
-	api   http.Handler
-	syncs int
+	// asterisk は管理画面に出す中継用 Asterisk の状態（試験で差し替える）
+	asterisk astver.Status
+	t        *testing.T
+	st       *store.Memory
+	box      *secret.Box
+	web      http.Handler
+	api      http.Handler
+	syncs    int
 	// relayDir は中継用 Asterisk の設定の書き出し先（実際の relay.Sync で書く）
 	relayDir string
+	discord  *fakeDiscord
 }
 
-func newHarness(t *testing.T, roles []string) *harness {
+func newHarness(t *testing.T, roles []string) *harness { return newHarnessWith(t, roles, nil) }
+
+func newHarnessWith(t *testing.T, roles []string, adjust func(*config.WebConfig)) *harness {
 	t.Helper()
 	discord := &fakeDiscord{members: map[string][]string{"alice": {"role-1"}, "bob": {"role-1"}, "carol": {"other"}}}
 	ds := httptest.NewServer(discord.handler(t))
@@ -85,7 +126,7 @@ func newHarness(t *testing.T, roles []string) *harness {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := &harness{t: t, st: store.NewMemory(), box: box, relayDir: t.TempDir()}
+	h := &harness{t: t, st: store.NewMemory(), box: box, relayDir: t.TempDir(), discord: discord}
 	ctx := context.Background()
 	// 管理コマンドで登録した既存の内線（既定の PBX へ登録する）
 	if err := h.st.UpsertExtension(ctx, store.Extension{
@@ -99,15 +140,20 @@ func newHarness(t *testing.T, roles []string) *harness {
 		_, err := relay.Sync(ctx, h.st, box, relay.Options{UpstreamHost: "100.64.0.10", UpstreamPort: 5060}, h.relayDir, nil)
 		return err
 	}
+	webCfg := config.WebConfig{
+		Enabled: true, DiscordClientID: "client-id", DiscordClientSecret: "client-secret",
+		DiscordGuildID: "guild-1", DiscordRoleIDs: roles, AdminIDs: []string{"admin"},
+		AllowedPBX:       []netip.Prefix{netip.MustParsePrefix("100.64.0.0/10")},
+		MaxPhonesPerUser: 2, SessionTTL: time.Hour, SupportCodeTTL: 30 * time.Minute, SupportSessionTTL: time.Hour,
+		MOHMaxFiles: 2, MOHMaxDuration: 30 * time.Second,
+	}
+	if adjust != nil {
+		adjust(&webCfg)
+	}
 	srv, err := New(h.st, box, Config{
 		PublicURL: "http://myvoip.test", EnrollmentCodeTTL: 10 * time.Minute, Relay: true,
-		Web: config.WebConfig{
-			Enabled: true, DiscordClientID: "client-id", DiscordClientSecret: "client-secret",
-			DiscordGuildID: "guild-1", DiscordRoleIDs: roles, AdminIDs: []string{"admin"},
-			AllowedPBX:       []netip.Prefix{netip.MustParsePrefix("100.64.0.0/10")},
-			MaxPhonesPerUser: 2, SessionTTL: time.Hour, SupportCodeTTL: 30 * time.Minute, SupportSessionTTL: time.Hour,
-			MOHMaxFiles: 2, MOHMaxDuration: 30 * time.Second,
-		},
+		Web:        webCfg,
+		Asterisk:   func(context.Context) astver.Status { return h.asterisk },
 		DiscordAPI: ds.URL, DiscordAuthorizeURL: "https://discord.example/oauth2/authorize",
 	}, syncer, log)
 	if err != nil {
@@ -836,5 +882,118 @@ func TestHoldMusicUploadIsValidated(t *testing.T) {
 	d.csrf = "wrong"
 	if rec := d.upload("/moh", "x", "x.wav", sineWAV(1.5)); rec.Code != http.StatusForbidden {
 		t.Fatalf("upload without csrf -> %d", rec.Code)
+	}
+}
+
+// ロールの剥奪・ギルドからの退出は、次の操作ですぐに反映する（ログイン中の画面も使えなくなる）。
+func TestRevokedMemberLosesAccessOnNextRequest(t *testing.T) {
+	h := newHarness(t, []string{"role-1"})
+	c := h.browser()
+	c.login("alice")
+	c.setPBX("100.64.0.11")
+
+	h.discord.set(func(f *fakeDiscord) { f.members["alice"] = []string{"other"} }) // ロールを外された
+	if rec := c.addPhone("x", "201", "pw"); rec.Code != http.StatusForbidden {
+		t.Fatalf("post after role removal -> %d", rec.Code)
+	}
+	if len(h.phones("alice")) != 0 {
+		t.Fatal("phone added after role removal")
+	}
+	if _, ok := c.cookies[sessionCookie]; ok {
+		t.Fatal("session cookie kept after role removal")
+	}
+	if rec := c.do(http.MethodGet, "/", nil); rec.Header().Get("Location") != "/login" {
+		t.Fatalf("dashboard after role removal -> %d %q", rec.Code, rec.Header().Get("Location"))
+	}
+
+	b := h.browser()
+	b.login("bob")
+	h.discord.set(func(f *fakeDiscord) { delete(f.members, "bob") }) // ギルドから退出した
+	if rec := b.do(http.MethodGet, "/", nil); rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/login?e=revoked" {
+		t.Fatalf("dashboard after leaving the guild -> %d %q", rec.Code, rec.Header().Get("Location"))
+	}
+
+	// 管理者はギルドの条件によらない
+	admin := h.browser()
+	admin.login("admin")
+	if rec := admin.do(http.MethodGet, "/admin", nil); rec.Code != http.StatusOK {
+		t.Fatalf("admin page -> %d", rec.Code)
+	}
+}
+
+// Discord に確かめられないときは操作させない（ログインは取り消さない）。
+func TestRequestsAreRefusedWhileDiscordCannotConfirm(t *testing.T) {
+	h := newHarness(t, nil)
+	c := h.browser()
+	c.login("alice")
+	h.discord.set(func(f *fakeDiscord) { f.down = true })
+	if rec := c.do(http.MethodGet, "/", nil); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("dashboard while Discord is unavailable -> %d", rec.Code)
+	}
+	if rec := c.post("/pbx", url.Values{"host": {"100.64.0.11"}}); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("post while Discord is unavailable -> %d", rec.Code)
+	}
+	h.discord.set(func(f *fakeDiscord) { f.down = false })
+	if rec := c.do(http.MethodGet, "/", nil); rec.Code != http.StatusOK {
+		t.Fatalf("dashboard after Discord recovered -> %d", rec.Code)
+	}
+}
+
+// DISCORD_BOT_TOKEN があれば Bot として確かめ、利用者のトークンは保存しない。
+func TestBotTokenChecksMembershipWithoutStoringUserTokens(t *testing.T) {
+	h := newHarnessWith(t, nil, func(c *config.WebConfig) { c.DiscordBotToken = "bot-token" })
+	c := h.browser()
+	if got := c.login("alice"); got != "/" {
+		t.Fatalf("login -> %q", got)
+	}
+	sess, err := h.st.GetWebSession(context.Background(), secret.Hash(c.cookies[sessionCookie].Value))
+	if err != nil || len(sess.DiscordTokenEnc) != 0 {
+		t.Fatalf("user token stored with a bot token: %v %d", err, len(sess.DiscordTokenEnc))
+	}
+	h.discord.set(func(f *fakeDiscord) { delete(f.members, "alice") })
+	if rec := c.do(http.MethodGet, "/", nil); rec.Header().Get("Location") != "/login?e=revoked" {
+		t.Fatalf("dashboard after leaving the guild -> %d %q", rec.Code, rec.Header().Get("Location"))
+	}
+	if h.discord.userChecks != 0 || h.discord.botChecks == 0 {
+		t.Fatalf("checks: user=%d bot=%d", h.discord.userChecks, h.discord.botChecks)
+	}
+}
+
+// DISCORD_RECHECK_SECONDS の間は、確かめた結果を使い回す。
+func TestMembershipCheckIsReusedWithinInterval(t *testing.T) {
+	h := newHarnessWith(t, nil, func(c *config.WebConfig) { c.RecheckInterval = time.Minute })
+	c := h.browser()
+	c.login("alice")
+	before := h.discord.userChecks
+	for i := 0; i < 5; i++ {
+		if rec := c.do(http.MethodGet, "/", nil); rec.Code != http.StatusOK {
+			t.Fatalf("dashboard -> %d", rec.Code)
+		}
+	}
+	if h.discord.userChecks != before {
+		t.Fatalf("checked %d more times within the interval", h.discord.userChecks-before)
+	}
+}
+
+// 管理画面に、中継用 Asterisk の版・入手元と、更新の有無を出す。
+func TestAdminShowsAsteriskVersionSourceAndUpdate(t *testing.T) {
+	h := newHarness(t, nil)
+	c := h.browser()
+	c.login("admin")
+	h.asterisk = astver.Status{
+		Running: "22.11.0", SourceURL: "https://downloads.example/asterisk-22.11.0.tar.gz", SourceSHA256: "abc123",
+		CheckEnabled: true, CheckedAt: time.Now(), Latest: "22.12.0", Newest: "24.0.0", UpdateAvailable: true, NewerLine: true,
+	}
+	body := c.do(http.MethodGet, "/admin", nil).Body.String()
+	for _, want := range []string{"22.11.0", "https://downloads.example/asterisk-22.11.0.tar.gz", "abc123", "更新があります（22.11.0 → 22.12.0）", "新しい系統：24.0.0"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("admin page lacks %q", want)
+		}
+	}
+
+	h.asterisk = astver.Status{Running: "22.12.0", CheckEnabled: true, CheckedAt: time.Now(), Latest: "22.12.0", Newest: "22.12.0"}
+	body = c.do(http.MethodGet, "/admin", nil).Body.String()
+	if !strings.Contains(body, "最新です") || strings.Contains(body, "更新があります") || !strings.Contains(body, "入手元の記録がありません") {
+		t.Errorf("up-to-date image without a recorded source is shown wrongly")
 	}
 }

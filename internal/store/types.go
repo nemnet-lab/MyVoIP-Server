@@ -78,6 +78,9 @@ type WebSession struct {
 	// SupportUserID は管理者がサポート用パスコードで開いている利用者
 	SupportUserID    string
 	SupportExpiresAt *time.Time
+	// DiscordTokenEnc は Discord のアクセストークン（暗号化）。操作のたびにギルドのメンバーか・ロールを持つかを確かめるのに使う
+	//（DISCORD_BOT_TOKEN を設定していれば使わないので空）
+	DiscordTokenEnc []byte
 }
 
 // SupportPasscode は利用者が管理者に伝えるサポート用パスコード（DB にはハッシュ）。

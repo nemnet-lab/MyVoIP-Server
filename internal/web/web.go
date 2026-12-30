@@ -31,6 +31,7 @@ import (
 
 	qrcode "github.com/skip2/go-qrcode"
 
+	"github.com/nemnet-lab/MyVoIP-Server/internal/astver"
 	"github.com/nemnet-lab/MyVoIP-Server/internal/audio"
 	"github.com/nemnet-lab/MyVoIP-Server/internal/config"
 	"github.com/nemnet-lab/MyVoIP-Server/internal/relay"
@@ -58,6 +59,8 @@ type Config struct {
 	// EndpointState は中継用 Asterisk の PJSIP エンドポイントの状態（online / offline）を返す。
 	// 利用者の PBX に届いているかの表示に使う（nil なら表示しない）
 	EndpointState func(ctx context.Context, resource string) (string, error)
+	// Asterisk は中継用 Asterisk の版・入手元・更新の有無を返す。管理画面に表示する（nil なら表示しない）
+	Asterisk func(ctx context.Context) astver.Status
 	// DiscordAPI と DiscordAuthorizeURL は試験で差し替える（空なら Discord 本番）
 	DiscordAPI          string
 	DiscordAuthorizeURL string
@@ -79,6 +82,9 @@ type Server struct {
 	// supportFails は管理者ごとのパスコード入力の失敗（総当たり対策）
 	failMu       sync.Mutex
 	supportFails map[string][]time.Time
+	// authChecked は、セッションごとに Discord でログインの条件を最後に確かめた時刻
+	authMu      sync.Mutex
+	authChecked map[string]time.Time
 }
 
 func New(st store.Store, box *secret.Box, cfg Config, syncer Syncer, log *slog.Logger) (*Server, error) {
@@ -93,6 +99,7 @@ func New(st store.Store, box *secret.Box, cfg Config, syncer Syncer, log *slog.L
 		http:         &http.Client{Timeout: 10 * time.Second},
 		pages:        map[string]*template.Template{},
 		supportFails: map[string][]time.Time{},
+		authChecked:  map[string]time.Time{},
 	}
 	funcs := template.FuncMap{
 		"datetime": func(t time.Time) string { return t.Local().Format("2006/01/02 15:04") },
@@ -272,6 +279,8 @@ func (s *Server) loadSession(r *http.Request) (*reqCtx, bool) {
 }
 
 // withUser はログインを求め、POST では CSRF トークンを確かめる。
+// どの操作でも、利用者が今もログインの条件（Discord のギルドのメンバー・ロール）を満たすかを先に確かめる。
+// 満たさなくなっていればログインを取り消し、Discord に確かめられないときは操作させない。
 func (s *Server) withUser(next handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		rc, ok := s.loadSession(r)
@@ -281,6 +290,27 @@ func (s *Server) withUser(next handler) http.HandlerFunc {
 				return
 			}
 			s.message(w, http.StatusForbidden, nil, "ログインが必要です", "ログインの有効期限が切れました。もう一度ログインしてください。")
+			return
+		}
+		switch err := s.stillAuthorized(r.Context(), rc.sess.Hash, rc.user.DiscordID, rc.sess.DiscordTokenEnc); {
+		case err == nil:
+		case errors.Is(err, errNotMember), errors.Is(err, errTokenRejected):
+			_ = s.store.DeleteWebSession(r.Context(), rc.sess.Hash)
+			http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "", Path: "/", MaxAge: -1, HttpOnly: true, Secure: s.secureCookies(), SameSite: http.SameSiteLaxMode})
+			reason := "revoked"
+			if errors.Is(err, errTokenRejected) {
+				reason = "relogin"
+			}
+			s.log.Info("web: session ended; login conditions no longer met", "user_id", rc.user.ID, "discord_id", rc.user.DiscordID, "reason", reason)
+			if r.Method == http.MethodGet {
+				http.Redirect(w, r, "/login?e="+reason, http.StatusSeeOther)
+				return
+			}
+			s.message(w, http.StatusForbidden, nil, "ログインが必要です", "ログインが無効になりました。もう一度ログインしてください。")
+			return
+		default:
+			s.log.Warn("web: could not verify login conditions with Discord; request refused", "user_id", rc.user.ID, "error", err)
+			s.message(w, http.StatusServiceUnavailable, nil, "確認できません", "Discord でログインの条件を確認できませんでした。しばらくしてから、もう一度お試しください。")
 			return
 		}
 		if r.Method == http.MethodPost {
@@ -331,6 +361,10 @@ func (s *Server) loginPage(w http.ResponseWriter, r *http.Request) {
 		p.Error = "このアカウントではログインできません。管理者に、Discord サーバーへの参加やロールの付与を依頼してください。"
 	case "disabled":
 		p.Error = "このアカウントは管理者によって停止されています。"
+	case "revoked":
+		p.Error = "ログインの条件（Discord サーバーへの参加・ロール）を満たさなくなったため、ログアウトしました。"
+	case "relogin":
+		p.Error = "Discord との連携の有効期限が切れました。もう一度ログインしてください。"
 	case "cancelled":
 		p.Error = "Discord でのログインが取り消されました。"
 	case "failed":
@@ -361,7 +395,7 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	token, err := s.exchangeCode(ctx, q.Get("code"))
+	token, tokenTTL, err := s.exchangeCode(ctx, q.Get("code"))
 	if err != nil {
 		s.log.Warn("web: discord token exchange failed", "error", err)
 		http.Redirect(w, r, "/login?e=failed", http.StatusSeeOther)
@@ -373,8 +407,8 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/login?e=failed", http.StatusSeeOther)
 		return
 	}
-	if err := s.authorize(ctx, token, du); err != nil {
-		if !errors.Is(err, errNotMember) {
+	if err := s.authorize(ctx, token, du.ID); err != nil {
+		if !errors.Is(err, errNotMember) && !errors.Is(err, errTokenRejected) {
 			s.log.Warn("web: discord membership check failed", "error", err)
 			http.Redirect(w, r, "/login?e=failed", http.StatusSeeOther)
 			return
@@ -396,15 +430,24 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	raw := secret.NewToken()
+	sessionTTL := s.cfg.Web.SessionTTL
+	var tokenEnc []byte
+	if s.needsUserToken(du.ID) {
+		// 操作のたびに、このトークンでギルドのメンバーか・ロールを持つかを確かめる。トークンの期限より長くはログインさせない
+		tokenEnc = s.box.Seal(token)
+		if tokenTTL > 0 && tokenTTL < sessionTTL {
+			sessionTTL = tokenTTL
+		}
+	}
 	if err := s.store.CreateWebSession(ctx, store.WebSession{
-		Hash: secret.Hash(raw), UserID: user.ID, CSRF: secret.NewToken(), ExpiresAt: time.Now().Add(s.cfg.Web.SessionTTL),
+		Hash: secret.Hash(raw), UserID: user.ID, CSRF: secret.NewToken(), ExpiresAt: time.Now().Add(sessionTTL), DiscordTokenEnc: tokenEnc,
 	}); err != nil {
 		s.log.Error("web: create session", "error", err)
 		http.Redirect(w, r, "/login?e=failed", http.StatusSeeOther)
 		return
 	}
 	http.SetCookie(w, &http.Cookie{
-		Name: sessionCookie, Value: raw, Path: "/", MaxAge: int(s.cfg.Web.SessionTTL.Seconds()),
+		Name: sessionCookie, Value: raw, Path: "/", MaxAge: int(sessionTTL.Seconds()),
 		HttpOnly: true, Secure: s.secureCookies(), SameSite: http.SameSiteLaxMode,
 	})
 	s.log.Info("web: login", "user_id", user.ID, "discord_id", du.ID, "admin", s.isAdminID(du.ID))
@@ -1205,6 +1248,7 @@ type adminData struct {
 	Users      []adminUserView
 	Extensions []adminExtensionView
 	Relay      bool
+	Asterisk   *astver.Status
 }
 
 func (s *Server) adminPage(w http.ResponseWriter, r *http.Request, rc *reqCtx) {
@@ -1241,6 +1285,12 @@ func (s *Server) adminPage(w http.ResponseWriter, r *http.Request, rc *reqCtx) {
 	}
 	for _, u := range users {
 		data.Users = append(data.Users, adminUserView{User: u, Phones: counts[u.ID], IsAdmin: s.isAdminID(u.DiscordID)})
+	}
+	if s.cfg.Asterisk != nil {
+		actx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		st := s.cfg.Asterisk(actx)
+		cancel()
+		data.Asterisk = &st
 	}
 	p := rc.page("管理")
 	p.Notice = noticeFrom(r)

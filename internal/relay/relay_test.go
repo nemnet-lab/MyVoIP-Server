@@ -34,6 +34,8 @@ func TestRenderRelayConfig(t *testing.T) {
 		"context=from-mobile",
 		"password=mobile-pw",
 		"permit=100.64.0.0/10",
+		// PBX 側のエンドポイント（認証なし）は、PBX のアドレスからの要求だけを受け付ける
+		"identify_by=ip\nset_var=MYVOIP_EXT=9002\ndeny=0.0.0.0/0.0.0.0\ndeny=::/0\npermit=100.64.0.10/32\n",
 		"allow=alaw,ulaw",
 		"identify_by=ip", // PBX 側のエンドポイントはユーザー名では一致させない
 		"qualify_frequency=30",

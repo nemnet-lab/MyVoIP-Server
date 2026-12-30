@@ -10,6 +10,37 @@
   </form>
 </section>
 
+{{with .Data.Asterisk}}
+<section class="card">
+  <h2>中継用 Asterisk</h2>
+  <table class="list">
+    <tbody>
+    <tr><th>使用中の版</th><td>{{if .Running}}{{.Running}}{{else}}<span class="muted">Asterisk に届かず、確認できません</span>{{end}}</td></tr>
+    <tr><th>入手元</th><td>
+      {{if .SourceURL}}公式のソースからビルド：{{.SourceURL}}{{if .SourceSHA256}}<br><span class="muted">SHA-256 {{.SourceSHA256}}</span>{{end}}
+      {{else if .Running}}<span class="muted">このイメージには入手元の記録がありません（ディストリビューションのパッケージなど）。</span>
+      {{else}}<span class="muted">確認できません</span>{{end}}
+    </td></tr>
+    <tr><th>最新版</th><td>
+      {{if not .CheckEnabled}}<span class="muted">確認しない設定です（ASTERISK_UPDATE_CHECK=false）</span>
+      {{else if .CheckedAt.IsZero}}<span class="muted">まだ確認できていません</span>
+      {{else}}
+        {{if .Latest}}{{.Latest}}{{else}}<span class="muted">使用中の系統のリリースが見つかりません</span>{{end}}
+        {{if .NewerLine}}<span class="muted">（新しい系統：{{.Newest}}）</span>{{end}}
+        <br><span class="muted">{{datetime .CheckedAt}} に確認</span>
+      {{end}}
+    </td></tr>
+    <tr><th>状態</th><td>
+      {{if .UpdateAvailable}}<strong>更新があります（{{.Running}} → {{.Latest}}）</strong>
+      {{else if and .Running .Latest}}最新です
+      {{else}}<span class="muted">判定できません</span>{{end}}
+    </td></tr>
+    </tbody>
+  </table>
+  <p class="muted">版は asterisk/Dockerfile の ASTERISK_VERSION で固定しています。更新するときは、版と SHA-256 を書き換えてイメージをビルドし直してください（Asterisk を入れ替えるあいだ、通話は切れます）。</p>
+</section>
+{{end}}
+
 <section class="card">
   <h2>利用者</h2>
   <div class="scroll">

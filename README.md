@@ -75,7 +75,8 @@ mkdir -p secrets            # 先に作る（compose に作らせると root の
 docker compose run --rm --no-deps myvoip gen-secret   # 出力を .env の MYVOIP_SECRET_KEY に貼る
 vi .env                   # プロキシ・アドレス・ARI・SIP・APNs の値を記入
 cp ~/AuthKey_XXXXXXXXXX.p8 secrets/apns.p8
-chmod 644 secrets/apns.p8   # コンテナ内の非 root ユーザーが読めるようにする
+sudo chown 65532:65532 secrets/apns.p8 && sudo chmod 400 secrets/apns.p8   # コンテナ内の非 root ユーザー（uid 65532）だけが読めるようにする
+sudo install -D -m 644 deploy/journald-myvoip.conf /etc/systemd/journald.conf.d/myvoip.conf && sudo systemctl restart systemd-journald   # ログの保存期間（3か月）と容量（1GB）
 docker compose up -d --build
 docker compose logs -f myvoip   # "ARI events connected" が出れば MikoPBX とつながっている
 ```
@@ -193,6 +194,7 @@ docker compose exec myvoip myvoip-server enroll-code --extension 201
 
 - 別々の PBX に同じ内線番号（例 201）があっても使えます。サーバーは内線ごとに `mv` で始まる識別子を振り、中継用 Asterisk のエンドポイント名と iPhone の SIP ユーザー名に使います。アプリには PBX での内線番号を表示します。
 - PBX からの着信は、登録時の `line` パラメーターだけでどの内線かを見分けます（PBX 側のエンドポイントは `identify_by=ip`）。ほかの利用者が SIP のユーザー名をまねて、別の利用者の iPhone に着信させることはできません。
+- PBX 側のエンドポイントは、その内線の PBX のアドレスからの SIP だけを受け付けます（`deny`/`permit`）。`line` を言い当てても、ほかのアドレスからは着信を作れません。PBX をホスト名で指定した場合（`UPSTREAM_SIP_HOST`）は、この制限は付きません。IP アドレスで指定してください。
 - 1人の利用者の設定に誤りがあっても、ほかの利用者の内線は登録されます（その内線だけを書かずに、ログに `relay: extension not registered to PBX` を出します）。
 
 **保留音**
@@ -222,6 +224,15 @@ docker compose exec myvoip myvoip-server enroll-code --extension 201
 3. `.env` に `DISCORD_CLIENT_ID`・`DISCORD_CLIENT_SECRET`・`MYVOIP_ADMIN_DISCORD_IDS`（自分の Discord ユーザー ID。Discord の設定で開発者モードを有効にすると、プロフィールからコピーできる）を設定する。
 4. ログインできる人を決める。`DISCORD_GUILD_ID` を指定するとその Discord サーバーのメンバーだけ、さらに `DISCORD_ROLE_IDS` を指定するとそのロールを持つメンバーだけがログインできる。個別に許可する人は `DISCORD_ALLOWED_USER_IDS`。どれも指定しなければ管理者だけがログインできる。
 5. `docker compose up -d --build --no-deps myvoip` で反映し、`MYVOIP_PUBLIC_URL` をブラウザで開く。
+
+**ログイン後の権限の確認**：ログインの条件（ギルドのメンバー・ロール）は、ログインのときだけでなく、**画面を開く・操作するたび**に Discord に問い合わせて確かめます。ギルドから外れた・ロールを外された利用者は、次の操作でログアウトになります。
+
+- 確かめた結果は `DISCORD_RECHECK_SECONDS`（既定 10 秒。0 なら要求のたび）の間だけ使い回します。
+- Discord に確かめられないとき（Discord の障害・回数制限）は、確かめられるまで操作を受け付けません（503）。
+- `DISCORD_BOT_TOKEN` を設定すると、Bot として確かめます（推奨）。Developer Portal の「Bot」でトークンを作り、Bot を `DISCORD_GUILD_ID` のサーバーに参加させます（権限の付与は不要）。利用者の Discord のトークンを保存せずに済み、回数制限にも余裕があります。
+- `DISCORD_BOT_TOKEN` が空なら、ログインした利用者の Discord のアクセストークンを暗号化してセッションに保存し、それで確かめます。ログインの有効時間は、このトークンの期限（7日）を超えません。
+- 管理者（`MYVOIP_ADMIN_DISCORD_IDS`）と `DISCORD_ALLOWED_USER_IDS` は `.env` の一覧で判断します（外すときは `.env` を変えて myvoip を再起動する）。
+- この確認は Web 管理画面のものです。登録済みの iPhone の着信・発信は、利用者がログインできなくなっても止まりません。止めるときは、管理者が内線の割り当てを解除するか `revoke-device` を実行します。
 
 **管理コマンドで登録済みの内線（例 9002）を Web に移す**：管理者が自分も Discord でログインして「PBX の設定」を保存し、管理画面で 9002 を自分に割り当てます。割り当てた内線は、利用者の PBX の設定があればそちらへ、なければ既定の PBX（`UPSTREAM_SIP_HOST`）へ登録します。
 
@@ -293,6 +304,12 @@ Stasis(myvoip,201)
 | バックアップ | `docker compose exec -T db pg_dump -U myvoip myvoip \| gzip > backup-$(date +%F).sql.gz`（`.env` と `secrets/` も別途保管） |
 
 - 履歴は180日を過ぎると自動で削除します。
+- **ログ**：コンテナのログはホストの journald に送ります（`docker compose logs` はそのまま使える。`journalctl -t myvoip/<コンテナ名>` でも読める）。保存期間と容量は `deploy/journald-myvoip.conf`（3か月・1GB。ホストの journal 全体にかかる）で決めます。リバースプロキシのアクセスログには、登録コードや Discord の認可コード（クエリー文字列）を残しません。中継用 Asterisk は通話記録（CDR）をファイルに残しません。
+- 中継用 Asterisk は、使わない機能（AMI・`/httpstatus`・電話機のプロビジョニング・Prometheus・SIP over WebSocket・見本のダイヤルプラン・CDR）を止めています（`asterisk/templates/`）。
+- **Asterisk の更新**：中継用 Asterisk は公式のソース（downloads.asterisk.org）からビルドし、版を `asterisk/Dockerfile` の `ASTERISK_VERSION` と `ASTERISK_SHA256` で固定しています。Web 管理画面の「管理」に、使用中の版・入手元・同じ系統（22.x など）の最新版・更新の有無が出ます（最新版は GitHub の公式リリース一覧を6時間ごとに確認。止めるなら `ASTERISK_UPDATE_CHECK=false`）。更新の手順：
+  1. `asterisk/Dockerfile` の `ASTERISK_VERSION` を新しい版に、`ASTERISK_SHA256` を `https://downloads.asterisk.org/pub/telephony/asterisk/releases/asterisk-<版>.sha256` の値に書き換える
+  2. 通話のない時間に `docker compose up -d --build asterisk`（ビルドに10分ほどかかる。入れ替えのあいだ通話は切れる）
+  3. 管理画面で使用中の版が変わり、「最新です」になったことを確かめる
 - `MYVOIP_SECRET_KEY` を失うと、登録済みの SIP パスワードを復号できなくなります。その場合は `extension set` をやり直してください。
 
 ## 8. 設定値（.env）
