@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, develop]
   pull_request:
 
 permissions:
@@ -35,3 +35,45 @@ jobs:
           COMPOSE_PROFILES=nginx,relay docker compose config --quiet
       - name: Build images
         run: COMPOSE_PROFILES=caddy,relay docker compose build myvoip asterisk
+
+  # develop に push され、検査が通ったら development のサーバーに反映する。
+  # runner は公開リポジトリに置くため、コードの取得も実行もせず、ホスト側の反映処理を起動するだけにする
+  deploy-development:
+    needs: [test, compose]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
+    runs-on: [self-hosted, myvoip-dev]
+    timeout-minutes: 90
+    permissions: {}
+    environment: development
+    concurrency:
+      group: deploy-development
+      cancel-in-progress: false
+    steps:
+      - name: Deploy
+        run: |
+          printf '%s' "$GITHUB_SHA" > /var/lib/myvoip-deploy/request/sha
+          sudo -n /usr/bin/systemctl start myvoip-deploy.service
+      - name: Result
+        if: always()
+        run: cat /var/lib/myvoip-deploy/status
+
+  # main に push され、検査が通ったら production のサーバーに反映する。
+  # runner は公開リポジトリに置くため、コードの取得も実行もせず、ホスト側の反映処理を起動するだけにする
+  deploy-production:
+    needs: [test, compose]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.PRODUCTION_DEPLOY_ENABLED == 'true'
+    runs-on: [self-hosted, myvoip-prod]
+    timeout-minutes: 90
+    permissions: {}
+    environment: production
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    steps:
+      - name: Deploy
+        run: |
+          printf '%s' "$GITHUB_SHA" > /var/lib/myvoip-deploy/request/sha
+          sudo -n /usr/bin/systemctl start myvoip-deploy.service
+      - name: Result
+        if: always()
+        run: cat /var/lib/myvoip-deploy/status

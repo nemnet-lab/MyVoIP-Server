@@ -43,8 +43,10 @@ iPhone ──SIP/RTP──▶ │ 中継用 Asterisk ──内線として登録
 | 項目 | 内容 |
 |---|---|
 | サーバー | Ubuntu Server 24.04 など Docker が動く Linux（1〜2 vCPU・メモリ 2GB 程度）。MikoPBX と同じ物理マシンの別 VM でもよい |
+| ディスク | 空き 20GB 以上を推奨（イメージのビルドで約 5GB 使う）。Ubuntu Server の既定の LVM は一部しか割り当てないことがあるので `df -h /` で確かめる |
+| ソフトウェア | Docker・Docker Compose v2・buildx（Ubuntu なら `sudo apt install docker.io docker-compose-v2 docker-buildx`）。`sudo` なしで使うなら `sudo usermod -aG docker $USER` のあとログインし直す |
 | 到達性 | iPhone（LAN・VPN 内）からこのサーバーの HTTP(S) ポートと MikoPBX の SIP/RTP ポートへ届くこと。このサーバーから MikoPBX の ARI と Apple の APNs（外向き HTTPS 443）へ届くこと |
-| APNs 認証キー | Apple Developer の Keys で作成した .p8 と Key ID。環境は「Sandbox & Production」（TestFlight は本番 APNs を使う） |
+| APNs 認証キー | Apple Developer の Keys で作成した .p8 と Key ID。環境は「Sandbox & Production」（TestFlight は本番 APNs を使う）、種類は「Team Scoped」。.p8 のダウンロードは1回だけで、作れる数に上限がある。上限に達したら既存の鍵を使う（使用中の鍵を失効させると、その鍵を使うサーバーの Push がすべて止まる）。鍵・Key ID・Team ID がそろわないと myvoip は起動しない |
 
 インターネットからの受信（ポート転送）は不要です。
 
@@ -67,11 +69,14 @@ MikoPBX の設定変更は不要です。
 
 ## 3. サーバーの起動
 
+**Docker を入れる前に**、LAN のアドレス帯（`ip route`）が Docker の既定（`172.17.0.0/16`・`172.18.0.0/16` など）と重ならないか確かめてください。重なる場合は先に [`/etc/docker/daemon.json` を作ります](#docker-の既定のアドレス帯との衝突)。後からだと、Docker を入れた時点でサーバーへ接続できなくなることがあります。
+
 ```bash
 git clone https://github.com/nemnet-lab/MyVoIP-Server.git
 cd MyVoIP-Server
 cp .env.example .env
 mkdir -p secrets            # 先に作る（compose に作らせると root の持ち物になる）
+vi .env                   # 先に DB_PASSWORD と ARI_PASSWORD を記入（例：openssl rand -hex 32）。空だと docker compose がエラーになる
 docker compose run --rm --no-deps myvoip gen-secret   # 出力を .env の MYVOIP_SECRET_KEY に貼る
 vi .env                   # プロキシ・アドレス・ARI・SIP・APNs の値を記入
 cp ~/AuthKey_XXXXXXXXXX.p8 secrets/apns.p8
@@ -135,6 +140,8 @@ docker compose exec myvoip myvoip-server check-ari --extension 201
 
 iPhone・このサーバー・MikoPBX をすべて同じ tailnet に入れ、Tailnet のアドレス（100.64.0.0/10）だけでやり取りする構成です。社内でも外出先でも同じ設定で使えます。
 
+次の表は直接モードの例です。中継モードでは、`SIP_DOMAIN` は**このサーバー**の Tailnet アドレス、`ARI_URL` は `http://<MYVOIP_DOCKER_GATEWAY>:8088/ari`、`UPSTREAM_SIP_HOST` は PBX の Tailnet アドレスにします。
+
 | 経路 | 設定 |
 |---|---|
 | iPhone → このサーバー（API） | `MYVOIP_PUBLIC_URL=http://<このサーバーの Tailnet アドレス>` |
@@ -143,11 +150,15 @@ iPhone・このサーバー・MikoPBX をすべて同じ tailnet に入れ、Tai
 | Tailnet 以外からの API を拒否 | `MYVOIP_ALLOWED_CLIENT_CIDRS=100.64.0.0/10` |
 
 - このサーバーのホストに Tailscale を入れて tailnet に参加させます（`tailscale up`）。Docker のポートは全インターフェースで待ち受けますが、`MYVOIP_ALLOWED_CLIENT_CIDRS` で Tailnet 以外からの API 要求を拒否します。
+- 続けて `sudo tailscale set --snat-subnet-routes=false` を実行します。実行しないと、コンテナへの通信の送信元が Docker のゲートウェイのアドレスに書き換わり、`MYVOIP_ALLOWED_CLIENT_CIDRS` に弾かれて 403 になります。
+- iPhone や管理画面を開く端末が別の tailnet にいる場合は、Tailscale の管理画面からこのサーバーを共有（Share）します。共有していないと、403 ではなくタイムアウトになります。
 - iPhone に Tailscale を入れ、**VPN オンデマンド**を有効にします。着信 Push でアプリが起きたときに VPN がつながっていないと、通話できません。
 - Tailscale の ACL で、iPhone → このサーバーの HTTP（80 または 443）、iPhone → MikoPBX の SIP（5060/UDP など）と RTP の範囲、このサーバー → MikoPBX の 8088/TCP を許可します。
 - **MikoPBX 側の注意**：Tailnet のクライアントに対して、MikoPBX が SIP の Contact・Via や SDP の音声アドレス（`c=`）に **Tailnet のアドレス**を使う必要があります。LAN のアドレスを返すと、無音になったり切断できなくなったりします。Asterisk の PJSIP では、トランスポートの `local_net`（LAN のアドレス帯）と `external_signaling_address` / `external_media_address`（MikoPBX の Tailnet アドレス）で調整します。
 
 ## 4. 内線と iPhone の登録
+
+> 同じ内線を2台のサーバー（本番と開発など）から PBX に登録しないでください。片方の着信がもう片方に奪われます。開発用には別の内線を用意します。
 
 ```bash
 # MikoPBX の既存内線を登録する（SIP パスワードを聞かれるので入力。コマンド履歴には残らない）
@@ -262,7 +273,16 @@ MikoPBX 2024.1 の画面には ARI を有効にする項目がないため、次
 
 ## Docker の既定のアドレス帯との衝突
 
-Docker は既定で `172.17.0.0/16`・`172.18.0.0/16` などをコンテナ用に使います。LAN が同じアドレス帯だと、Docker が動いているホスト（このサーバー・MikoPBX のホスト）からその LAN へ届かなくなります。LAN と重なる場合は、`/etc/docker/daemon.json` の `bip` と `default-address-pools` を、使っていないアドレス帯（例 `10.200.0.0/16`）に変えてください。変更には Docker の再起動が必要です（MikoPBX を Docker で動かしている場合は通話が切れます）。
+Docker は既定で `172.17.0.0/16`・`172.18.0.0/16` などをコンテナ用に使います。LAN が同じアドレス帯だと、Docker が動いているホスト（このサーバー・MikoPBX のホスト）からその LAN へ届かなくなります。LAN と重なる場合は、`/etc/docker/daemon.json` の `bip` と `default-address-pools` を、使っていないアドレス帯（例 `10.200.0.0/16`）に変えてください。
+
+```json
+{
+  "bip": "10.200.0.1/24",
+  "default-address-pools": [{"base": "10.200.0.0/16", "size": 24}]
+}
+```
+
+変更には Docker の再起動が必要です（MikoPBX を Docker で動かしている場合は通話が切れます）。
 
 ## 6. 着信ルート（MikoPBX）
 
@@ -312,6 +332,23 @@ Stasis(myvoip,201)
   3. 管理画面で使用中の版が変わり、「最新です」になったことを確かめる
 - `MYVOIP_SECRET_KEY` を失うと、登録済みの SIP パスワードを復号できなくなります。その場合は `extension set` をやり直してください。
 
+### GitHub Actions による反映
+
+| 操作 | 反映先 |
+|---|---|
+| `develop` に push し、CI が通る | 開発用サーバー（runner `myvoip-dev`） |
+| `main` への PR をマージし、CI が通る | 本番サーバー（runner `myvoip-prod`。リポジトリの変数 `PRODUCTION_DEPLOY_ENABLED=true` のとき） |
+
+`main` への直接の push はできません。PR のマージを本番への反映の承認とします（GitHub では自分の PR を自分で承認できないため）。
+
+- 反映の流れ：コミットの検証 → データベースのバックアップ（`/var/lib/myvoip-deploy/backup`、直近5件）→ ビルド → 通話がなくなるのを待つ（最長20分。超えたら中止）→ 入れ替え → ヘルスチェック・ARI・PBX への登録数の確認。失敗したら直前のコミットに戻します（データベースのマイグレーションは戻りません）。
+- 列の削除・名前の変更など、戻せない可能性のあるマイグレーションを含む変更は自動では反映せず、失敗にします。サーバーで手動で反映してください。
+- 中継用 Asterisk のイメージは `asterisk/` に変更があるときだけ作り直します。
+- `.env` と `secrets/` は反映の対象外です。項目を増やしたときは、各サーバーで先に追記してください。
+- 導入：反映先で `deploy/actions/install.sh <myvoip-dev または myvoip-prod> <ブランチ> <ディレクトリ>` を実行します。`deploy/actions/` を変えたときも、もう一度実行してください（自動では更新されません）。
+- リポジトリは公開なので、runner は専用のユーザー `gha-runner` で動かし、許すのは反映処理（`myvoip-deploy.service`）の起動だけです。docker は使えず、LAN・Tailnet への通信も止めています。反映処理は、決まったブランチに含まれるコミットだけを受け付けます。フォークからの PR のワークフローは、必ず承認してから実行する設定にしてください。
+- 失敗したとき：Actions のログには要約だけが出ます。詳しくはサーバーで `journalctl -u myvoip-deploy`。
+
 ## 8. 設定値（.env）
 
 [.env.example](.env.example) を参照してください。
@@ -319,7 +356,9 @@ Stasis(myvoip,201)
 ## 開発
 
 ```bash
-go test -race ./...                 # Go 1.24 以降
+gofmt -l .                          # 何も出なければよい
+go vet ./...
+go test -race ./...                 # Go 1.24 以降。-race には C コンパイラ（gcc）も必要
 docker compose build myvoip         # イメージのビルド
 ```
 
@@ -349,7 +388,9 @@ docker compose build myvoip         # イメージのビルド
 | アプリで登録時に通信できない | iPhone から `MYVOIP_PUBLIC_URL` に届くか（LAN・VPN の接続）。初回は iPhone の「ローカルネットワーク」許可を求められるので許可する |
 | API が 403 `client_not_allowed` | `MYVOIP_ALLOWED_CLIENT_CIDRS` の範囲外から接続している（ログの `client` を確認）。Tailnet 経由で接続しているか |
 | ARI に接続できない（404） | 直接モードの MikoPBX 2024.1 は `ARI_URL` に接頭辞 `/asterisk` が必要 |
-| 中継モードで MikoPBX に登録できない | `docker compose exec asterisk asterisk -rx "pjsip show registrations"`。`UPSTREAM_SIP_HOST`・内線の SIP パスワード・MikoPBX への到達性 |
+| 中継モードで MikoPBX に登録できない | `docker compose exec asterisk asterisk -rx "pjsip show registrations"`。`UPSTREAM_SIP_HOST`・内線の SIP パスワード・MikoPBX への到達性。`Rejected` でログに `Authentication credentials not accepted` が出るなら、内線がないか SIP パスワードの誤り |
+| ログに `ARI subscription failed ... Event source does not exist` が続く | 内線が1つも登録されていないあいだは正常。内線を登録すると `ARI subscribed` になる |
+| 管理画面・API がタイムアウトする | 端末の Tailscale が接続中か、端末の一覧にこのサーバーが出ているか（別の tailnet なら共有が必要） |
 | 中継モードで ARI に接続できない | `ARI_URL` が `MYVOIP_DOCKER_GATEWAY` のアドレスか。Compose のネットワークを変えたら `docker compose down` してから `up` する |
 | アプリで「登録コードが無効」 | 10分の期限切れ・使用済み。コードを再発行する |
 

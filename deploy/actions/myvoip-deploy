@@ -1,0 +1,112 @@
+#!/bin/bash
+# GitHub Actions から起動される反映処理（myvoip-deploy.service が実行する）。
+# runner からは「どのコミットを反映したいか」だけを受け取り、決まったブランチに含まれるかをここで確かめる。
+# STATUS に書いた内容は公開リポジトリの Actions のログに出る。秘密の値やアプリのログは書かない。
+set -Eeuo pipefail
+: "${DEPLOY_BRANCH:?}" "${DEPLOY_DIR:?}" "${CALL_WAIT_SECONDS:=1200}"
+STATE=/var/lib/myvoip-deploy
+REQUEST=$STATE/request/sha
+STATUS=$STATE/status
+export BUILDX_NO_DEFAULT_ATTESTATIONS=1   # 中身が同じならイメージの ID を変えない（無用な再作成を避ける）
+umask 077
+: > "$STATUS"; chmod 644 "$STATUS"
+say() { echo "$*"; echo "$(date -u +%H:%M:%SZ) $*" >> "$STATUS"; }
+die() { say "失敗: $*"; exit 1; }
+trap 'say "失敗: 途中でエラーになりました（詳細はホストの journalctl -u myvoip-deploy）"' ERR
+
+want=$(head -c 40 "$REQUEST" 2>/dev/null || true)
+[[ $want =~ ^[0-9a-f]{40}$ ]] || die "反映するコミットの指定が正しくありません"
+cd "$DEPLOY_DIR"
+[ -z "$(git status --porcelain --untracked-files=no)" ] || die "反映先に未コミットの変更があります"
+git fetch --quiet origin "+refs/heads/$DEPLOY_BRANCH:refs/remotes/origin/$DEPLOY_BRANCH"
+git merge-base --is-ancestor "$want" "origin/$DEPLOY_BRANCH" 2>/dev/null || die "$DEPLOY_BRANCH に含まれないコミットです"
+prev=$(git rev-parse HEAD)
+if [ "$prev" != "$want" ] && git merge-base --is-ancestor "$want" "$prev" && git merge-base --is-ancestor "$prev" "origin/$DEPLOY_BRANCH"; then
+  say "より新しい ${prev:0:12} を反映済みのため、何もしません"; exit 0
+fi
+
+# 戻せないマイグレーションは自動で反映しない（失敗時に戻せるのはコードだけのため）
+if git diff --unified=0 "$prev" "$want" -- internal/store/migrations | grep -E '^\+[^+]' | grep -qiE '\b(drop|rename|truncate|delete[[:space:]]+from|set[[:space:]]+not[[:space:]]+null|alter[[:space:]]+column)\b'; then
+  die "元に戻せない可能性のあるマイグレーションが含まれます。ホストで手動で反映してください"
+fi
+
+services=$(docker compose config --services)
+has() { grep -qx "$1" <<<"$services"; }
+changed() { ! git diff --quiet "$1" "$2" -- "$3"; }
+active_calls() {
+  has asterisk || { echo 0; return; }
+  local out; out=$(docker compose exec -T asterisk asterisk -rx "core show channels count" 2>/dev/null) || { echo 0; return; }
+  awk '/active channel/ {print $1; exit}' <<<"$out"
+}
+registered() {
+  has asterisk || { echo 0; return; }
+  docker compose exec -T asterisk asterisk -rx "pjsip show registrations" 2>/dev/null | grep -cw Registered || true
+}
+# PBX への登録数が反映前に戻るのを待つ。1件も戻らなければ失敗、一部だけなら PBX 側の都合もあるので警告にとどめる
+check_registered() {
+  local end=$((SECONDS + 90)) n
+  while n=$(registered); [ "$n" -lt "$registered_before" ]; do
+    if [ $SECONDS -ge $end ]; then
+      say "警告: PBX への登録数が減りました（$registered_before → $n）"
+      [ "$n" -gt 0 ]; return
+    fi
+    sleep 5
+  done
+  say "PBX への登録数: $n（反映前 $registered_before）"
+}
+wait_idle() {
+  local end=$((SECONDS + CALL_WAIT_SECONDS)) n
+  while n=$(active_calls); [ "${n:-0}" != 0 ]; do
+    [ $SECONDS -lt $end ] || return 1
+    sleep 5
+  done
+}
+healthy() {
+  local end=$((SECONDS + 120)) bad s id st
+  while :; do
+    bad=
+    for s in $services; do
+      id=$(docker compose ps -q "$s"); st=none
+      [ -z "$id" ] || st=$(docker inspect -f '{{.State.Status}}/{{if .State.Health}}{{.State.Health.Status}}{{else}}healthy{{end}}' "$id")
+      [ "$st" = running/healthy ] || bad+=" $s"
+    done
+    if [ -z "$bad" ] && docker compose exec -T myvoip /usr/local/bin/myvoip-server check-ari >/dev/null 2>&1; then return 0; fi
+    [ $SECONDS -lt $end ] || { say "正常にならないコンテナ:${bad:- （ARI に接続できない）}"; return 1; }
+    sleep 3
+  done
+}
+# apply <反映するコミット> <比べるコミット>
+apply() {
+  local to=$1 from=$2 build=(myvoip) proxy
+  git checkout --quiet --detach "$to" || return 1
+  if has asterisk && { changed "$from" "$to" asterisk || ! docker image inspect myvoip-asterisk:latest >/dev/null 2>&1; }; then build+=(asterisk); fi
+  say "${to:0:12} をビルドします: ${build[*]}"
+  docker compose build --quiet "${build[@]}" || return 1
+  wait_idle || { say "通話が終わらないため中止します"; return 2; }
+  docker compose up -d --no-build --quiet-pull || return 1
+  # 設定ファイルは単体でマウントしているので、差し替わったら作り直さないと古い内容のままになる
+  for proxy in caddy nginx; do
+    if has "$proxy" && changed "$from" "$to" proxy; then docker compose up -d --no-build --no-deps --force-recreate "$proxy" || return 1; fi
+  done
+  healthy && check_registered
+}
+registered_before=$(registered)
+
+if [ -n "$(docker compose ps -q db)" ]; then
+  mkdir -p "$STATE/backup"
+  docker compose exec -T db pg_dump -U myvoip myvoip | gzip > "$STATE/backup/$(date -u +%Y%m%dT%H%M%SZ)-${prev:0:12}.sql.gz"
+  ls -1t "$STATE"/backup/*.sql.gz | tail -n +6 | xargs -r rm --
+  say "データベースをバックアップしました（直近5件を保持）"
+fi
+
+rc=0; apply "$want" "$prev" || rc=$?
+if [ $rc = 2 ]; then git checkout --quiet --detach "$prev"; exit 1; fi
+if [ $rc != 0 ]; then
+  [ "$prev" != "$want" ] || die "${want:0:12} を反映できませんでした"
+  say "反映に失敗したため ${prev:0:12} に戻します（データベースの変更は戻りません）"
+  apply "$prev" "$want" || die "元に戻せませんでした。ホストの確認が必要です"
+  die "${want:0:12} を反映できず、${prev:0:12} に戻しました"
+fi
+docker image prune -f >/dev/null || true
+docker builder prune -f --filter until=336h >/dev/null || true
+say "反映しました: ${prev:0:12} → ${want:0:12}"
