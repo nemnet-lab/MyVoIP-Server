@@ -403,11 +403,11 @@ func (p *Postgres) PurgeHistoryBefore(ctx context.Context, before time.Time) (in
 
 // --- Web 管理画面：利用者
 
-const userColumns = `id, discord_id, discord_username, display_name, disabled, created_at, last_login_at, pbx_host, pbx_port`
+const userColumns = `id, discord_id, discord_username, display_name, disabled, created_at, last_login_at, pbx_host, pbx_port, answer_bulk`
 
 func scanUser(row pgx.Row) (User, error) {
 	var u User
-	err := row.Scan(&u.ID, &u.DiscordID, &u.DiscordUsername, &u.DisplayName, &u.Disabled, &u.CreatedAt, &u.LastLoginAt, &u.PBXHost, &u.PBXPort)
+	err := row.Scan(&u.ID, &u.DiscordID, &u.DiscordUsername, &u.DisplayName, &u.Disabled, &u.CreatedAt, &u.LastLoginAt, &u.PBXHost, &u.PBXPort, &u.AnswerBulk)
 	return u, notFound(err)
 }
 
@@ -604,6 +604,9 @@ func (p *Postgres) ReleaseExtension(ctx context.Context, number string, now time
 	if _, err := tx.Exec(ctx, `DELETE FROM enrollment_codes WHERE extension=$1`, number); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(ctx, `DELETE FROM answer_settings WHERE extension=$1`, number); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(ctx, `DELETE FROM history WHERE extension=$1`, number); err != nil {
 		return err
 	}
@@ -666,7 +669,13 @@ func scanMOH(row pgx.Row) (MOHFile, error) {
 	return m, notFound(err)
 }
 
-func (p *Postgres) listMOH(ctx context.Context, query string, args ...any) ([]MOHFile, error) {
+// 保留音と案内音声は同じ形の別の表に保存する（table はこのファイルの定数だけを渡す）。
+const (
+	mohTable          = "moh_files"
+	announcementTable = "announcement_files"
+)
+
+func (p *Postgres) listAudio(ctx context.Context, query string, args ...any) ([]MOHFile, error) {
 	rows, err := p.pool.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
@@ -683,7 +692,7 @@ func (p *Postgres) listMOH(ctx context.Context, query string, args ...any) ([]MO
 	return list, rows.Err()
 }
 
-func (p *Postgres) CreateMOH(ctx context.Context, m MOHFile, max int) error {
+func (p *Postgres) createAudio(ctx context.Context, table string, m MOHFile, max int) error {
 	tx, err := p.pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -694,39 +703,27 @@ func (p *Postgres) CreateMOH(ctx context.Context, m MOHFile, max int) error {
 		return notFound(err)
 	}
 	var count int
-	if err := tx.QueryRow(ctx, `SELECT count(*) FROM moh_files WHERE owner_user_id=$1`, m.OwnerUserID).Scan(&count); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM `+table+` WHERE owner_user_id=$1`, m.OwnerUserID).Scan(&count); err != nil {
 		return err
 	}
 	if count >= max {
 		return ErrLimit
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO moh_files(id, owner_user_id, name, duration_ms, size_bytes, data) VALUES ($1,$2,$3,$4,$5,$6)`,
+	if _, err := tx.Exec(ctx, `INSERT INTO `+table+`(id, owner_user_id, name, duration_ms, size_bytes, data) VALUES ($1,$2,$3,$4,$5,$6)`,
 		m.ID, m.OwnerUserID, m.Name, m.DurationMS, len(m.Data), m.Data); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
 }
 
-func (p *Postgres) GetMOH(ctx context.Context, id string) (MOHFile, error) {
-	return scanMOH(p.pool.QueryRow(ctx, `SELECT `+mohColumns+` FROM moh_files WHERE id=$1`, id))
-}
-
-func (p *Postgres) GetMOHData(ctx context.Context, id string) ([]byte, error) {
+func (p *Postgres) audioData(ctx context.Context, table, id string) ([]byte, error) {
 	var data []byte
-	err := p.pool.QueryRow(ctx, `SELECT data FROM moh_files WHERE id=$1`, id).Scan(&data)
+	err := p.pool.QueryRow(ctx, `SELECT data FROM `+table+` WHERE id=$1`, id).Scan(&data)
 	return data, notFound(err)
 }
 
-func (p *Postgres) ListMOHByOwner(ctx context.Context, userID string) ([]MOHFile, error) {
-	return p.listMOH(ctx, `SELECT `+mohColumns+` FROM moh_files WHERE owner_user_id=$1 ORDER BY created_at, id`, userID)
-}
-
-func (p *Postgres) ListAllMOH(ctx context.Context) ([]MOHFile, error) {
-	return p.listMOH(ctx, `SELECT `+mohColumns+` FROM moh_files ORDER BY id`)
-}
-
-func (p *Postgres) DeleteMOH(ctx context.Context, id string) error {
-	tag, err := p.pool.Exec(ctx, `DELETE FROM moh_files WHERE id=$1`, id)
+func (p *Postgres) deleteAudio(ctx context.Context, table, id string) error {
+	tag, err := p.pool.Exec(ctx, `DELETE FROM `+table+` WHERE id=$1`, id)
 	if err != nil {
 		return err
 	}
@@ -734,6 +731,54 @@ func (p *Postgres) DeleteMOH(ctx context.Context, id string) error {
 		return ErrNotFound
 	}
 	return nil
+}
+
+func (p *Postgres) CreateMOH(ctx context.Context, m MOHFile, max int) error {
+	return p.createAudio(ctx, mohTable, m, max)
+}
+
+func (p *Postgres) GetMOH(ctx context.Context, id string) (MOHFile, error) {
+	return scanMOH(p.pool.QueryRow(ctx, `SELECT `+mohColumns+` FROM `+mohTable+` WHERE id=$1`, id))
+}
+
+func (p *Postgres) GetMOHData(ctx context.Context, id string) ([]byte, error) {
+	return p.audioData(ctx, mohTable, id)
+}
+
+func (p *Postgres) ListMOHByOwner(ctx context.Context, userID string) ([]MOHFile, error) {
+	return p.listAudio(ctx, `SELECT `+mohColumns+` FROM `+mohTable+` WHERE owner_user_id=$1 ORDER BY created_at, id`, userID)
+}
+
+func (p *Postgres) ListAllMOH(ctx context.Context) ([]MOHFile, error) {
+	return p.listAudio(ctx, `SELECT `+mohColumns+` FROM `+mohTable+` ORDER BY id`)
+}
+
+func (p *Postgres) DeleteMOH(ctx context.Context, id string) error {
+	return p.deleteAudio(ctx, mohTable, id)
+}
+
+func (p *Postgres) CreateAnnouncement(ctx context.Context, m MOHFile, max int) error {
+	return p.createAudio(ctx, announcementTable, m, max)
+}
+
+func (p *Postgres) GetAnnouncement(ctx context.Context, id string) (MOHFile, error) {
+	return scanMOH(p.pool.QueryRow(ctx, `SELECT `+mohColumns+` FROM `+announcementTable+` WHERE id=$1`, id))
+}
+
+func (p *Postgres) GetAnnouncementData(ctx context.Context, id string) ([]byte, error) {
+	return p.audioData(ctx, announcementTable, id)
+}
+
+func (p *Postgres) ListAnnouncementsByOwner(ctx context.Context, userID string) ([]MOHFile, error) {
+	return p.listAudio(ctx, `SELECT `+mohColumns+` FROM `+announcementTable+` WHERE owner_user_id=$1 ORDER BY created_at, id`, userID)
+}
+
+func (p *Postgres) ListAllAnnouncements(ctx context.Context) ([]MOHFile, error) {
+	return p.listAudio(ctx, `SELECT `+mohColumns+` FROM `+announcementTable+` ORDER BY id`)
+}
+
+func (p *Postgres) DeleteAnnouncement(ctx context.Context, id string) error {
+	return p.deleteAudio(ctx, announcementTable, id)
 }
 
 func (p *Postgres) SetExtensionMOH(ctx context.Context, number, mohID string) error {
@@ -748,6 +793,75 @@ func (p *Postgres) SetExtensionMOH(ctx context.Context, number, mohID string) er
 			FROM moh_files m
 			WHERE e.number=$1 AND m.id=$2 AND e.owner_user_id IS NOT NULL AND m.owner_user_id=e.owner_user_id`, number, mohID)
 	}
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// --- Web 管理画面：電話に出られないとき
+
+func (p *Postgres) GetAnswerSettings(ctx context.Context, scope AnswerScope) (AnswerSettings, error) {
+	var s AnswerSettings
+	err := p.pool.QueryRow(ctx, `
+		SELECT ring_seconds, noanswer_action, noanswer_number, COALESCE(noanswer_announcement_id, ''),
+			away_action, away_number, COALESCE(away_announcement_id, ''), away_windows
+		FROM answer_settings WHERE extension=NULLIF($1,'') OR user_id=NULLIF($2,'')`, scope.Extension, scope.UserID).
+		Scan(&s.RingSeconds, &s.NoAnswer.Kind, &s.NoAnswer.Number, &s.NoAnswer.AnnouncementID,
+			&s.Away.Kind, &s.Away.Number, &s.Away.AnnouncementID, &s.Windows)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return AnswerSettings{}, nil
+	}
+	return s, err
+}
+
+func (p *Postgres) SaveAnswerSettings(ctx context.Context, scope AnswerScope, s AnswerSettings) error {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	// 設定の持ち主を確かめ、その利用者の案内音声だけを使えるようにする
+	owner, conflict := scope.UserID, "user_id"
+	if scope.Extension != "" {
+		conflict = "extension"
+		if err := tx.QueryRow(ctx, `SELECT owner_user_id FROM extensions WHERE number=$1 AND owner_user_id IS NOT NULL FOR SHARE`, scope.Extension).Scan(&owner); err != nil {
+			return notFound(err)
+		}
+	} else if err := tx.QueryRow(ctx, `SELECT id FROM users WHERE id=$1`, owner).Scan(&owner); err != nil {
+		return notFound(err)
+	}
+	for _, id := range []string{s.NoAnswer.AnnouncementID, s.Away.AnnouncementID} {
+		if id == "" {
+			continue
+		}
+		var found string
+		if err := tx.QueryRow(ctx, `SELECT id FROM announcement_files WHERE id=$1 AND owner_user_id=$2 FOR SHARE`, id, owner).Scan(&found); err != nil {
+			return notFound(err)
+		}
+	}
+	windows := s.Windows
+	if windows == nil {
+		windows = []AwayWindow{}
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO answer_settings(extension, user_id, ring_seconds, noanswer_action, noanswer_number, noanswer_announcement_id,
+			away_action, away_number, away_announcement_id, away_windows, updated_at)
+		VALUES (NULLIF($1,''),NULLIF($2,''),$3,$4,$5,NULLIF($6,''),$7,$8,NULLIF($9,''),$10,now())
+		ON CONFLICT (`+conflict+`) DO UPDATE SET ring_seconds=$3, noanswer_action=$4, noanswer_number=$5, noanswer_announcement_id=NULLIF($6,''),
+			away_action=$7, away_number=$8, away_announcement_id=NULLIF($9,''), away_windows=$10, updated_at=now()`,
+		scope.Extension, scope.UserID, s.RingSeconds, string(s.NoAnswer.Kind), s.NoAnswer.Number, s.NoAnswer.AnnouncementID,
+		string(s.Away.Kind), s.Away.Number, s.Away.AnnouncementID, windows); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (p *Postgres) SetUserAnswerBulk(ctx context.Context, userID string, bulk bool) error {
+	tag, err := p.pool.Exec(ctx, `UPDATE users SET answer_bulk=$2 WHERE id=$1`, userID, bulk)
 	if err != nil {
 		return err
 	}

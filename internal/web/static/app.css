@@ -44,6 +44,20 @@ body {
   line-height: 1.6;
 }
 
+/* 本番以外の目印。スクロールしても見えるよう上に固定する */
+.env-bar {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0 12px;
+  padding: 6px 16px;
+  background: #7c3aed;
+  color: #ffffff;
+}
+
 .top {
   display: flex;
   flex-wrap: wrap;
@@ -158,3 +172,19 @@ code.big { font-size: 1.6rem; letter-spacing: 0.08em; }
 
 audio { max-width: 100%; height: 36px; }
 input[type="file"] { padding: 6px; }
+
+/* 電話に出られないとき */
+fieldset { min-width: 0; margin: 0; }
+fieldset.all { border: none; padding: 0; }
+fieldset.group { display: grid; gap: 12px; border: 1px solid var(--border); border-radius: 8px; padding: 12px; }
+fieldset.group legend { font-weight: 600; padding: 0 4px; }
+fieldset.group p { margin: 0; }
+/* 一括設定を使っているあいだの、変えられない設定 */
+fieldset.all:disabled { opacity: 0.5; filter: grayscale(1); }
+fieldset.all:disabled * { cursor: not-allowed; }
+[hidden] { display: none !important; }
+.away-rows { display: grid; gap: 12px; }
+.away-row { display: grid; gap: 4px; }
+.days { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.days label.check { gap: 4px; }
+ul.notes { padding-left: 1.2em; }

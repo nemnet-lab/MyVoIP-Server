@@ -126,9 +126,12 @@ func serve(log *slog.Logger) error {
 	ariClient := ari.New(cfg.ARIURL, cfg.ARIUser, cfg.ARIPassword, cfg.ARIApp, log)
 	// PJSIP の登録先の変化（ContactStatusChange）を受け取り、端末への発呼先の特定に使う
 	ariClient.SubscribeOnConnect("endpoint:PJSIP")
-	controller := calls.New(db, ariClient, pusher, log, calls.Options{
-		RingTimeout: cfg.RingTimeout, TestSound: cfg.TestCallSound, DialExtensionNumber: cfg.RelayEnabled,
-	})
+	callOptions := calls.Options{RingTimeout: cfg.RingTimeout, TestSound: cfg.TestCallSound, DialExtensionNumber: cfg.RelayEnabled}
+	if cfg.RelayEnabled {
+		// 案内音声は中継用 Asterisk との共有ボリュームに置き、転送は内線の PBX へ発信する。直接モードでは使えない
+		callOptions.AnnouncementMedia, callOptions.ForwardEndpoint = relay.AnnouncementMedia, relay.ForwardEndpoint
+	}
+	controller := calls.New(db, ariClient, pusher, log, callOptions)
 	if cfg.RelayEnabled {
 		// 中継用 Asterisk の設定を DB から書き出す。Asterisk の起動待ちのため、反映できるまで再試行する
 		go syncRelayUntilDone(ctx, db, box, cfg, ariClient, log)
@@ -168,7 +171,7 @@ func serve(log *slog.Logger) error {
 			asterisk = func(ctx context.Context) astver.Status { return checker.Status(ctx, ariClient) }
 		}
 		webServer, err := web.New(db, box, web.Config{
-			Asterisk:  asterisk,
+			Asterisk: asterisk, Environment: cfg.Environment,
 			PublicURL: cfg.PublicURL, EnrollmentCodeTTL: cfg.EnrollmentCodeTTL, Relay: cfg.RelayEnabled, Web: cfg.Web,
 			EndpointState: func(ctx context.Context, resource string) (string, error) {
 				return ariClient.EndpointState(ctx, "PJSIP", resource)

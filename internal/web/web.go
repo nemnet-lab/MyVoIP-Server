@@ -17,13 +17,11 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
-	"io"
 	"io/fs"
 	"log/slog"
 	"math/big"
 	"net/http"
 	"net/netip"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,7 +30,6 @@ import (
 	qrcode "github.com/skip2/go-qrcode"
 
 	"github.com/nemnet-lab/MyVoIP-Server/internal/astver"
-	"github.com/nemnet-lab/MyVoIP-Server/internal/audio"
 	"github.com/nemnet-lab/MyVoIP-Server/internal/config"
 	"github.com/nemnet-lab/MyVoIP-Server/internal/relay"
 	"github.com/nemnet-lab/MyVoIP-Server/internal/secret"
@@ -56,6 +53,8 @@ type Config struct {
 	// Relay は中継モード（iPhone を削除したら中継用のパスワードを作り直し、設定を反映する）
 	Relay bool
 	Web   config.WebConfig
+	// Environment は本番以外で画面に出す環境の名前（本番は空）
+	Environment string
 	// EndpointState は中継用 Asterisk の PJSIP エンドポイントの状態（online / offline）を返す。
 	// 利用者の PBX に届いているかの表示に使う（nil なら表示しない）
 	EndpointState func(ctx context.Context, resource string) (string, error)
@@ -140,8 +139,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /phones/{number}/moh", s.withUser(s.self(s.assignMOH)))
 	mux.HandleFunc("POST /moh", s.withUser(s.self(s.uploadMOH)))
 	mux.HandleFunc("POST /moh/{id}/delete", s.withUser(s.self(s.deleteMOH)))
+	mux.HandleFunc("POST /phones/{number}/answer", s.withUser(s.self(s.savePhoneAnswer)))
+	mux.HandleFunc("POST /answer", s.withUser(s.self(s.saveBulkAnswer)))
+	mux.HandleFunc("POST /announcements", s.withUser(s.self(s.uploadAnnouncement)))
+	mux.HandleFunc("POST /announcements/{id}/delete", s.withUser(s.self(s.deleteAnnouncement)))
 	// 試聴は本人だけ（サポート中の管理者にも聞かせない）
 	mux.HandleFunc("GET /moh/{id}/audio", s.withUser(s.mohAudio))
+	mux.HandleFunc("GET /announcements/{id}/audio", s.withUser(s.announcementAudio))
 	mux.HandleFunc("POST /support-passcode", s.withUser(s.createPasscode))
 	mux.HandleFunc("POST /support-passcode/delete", s.withUser(s.deletePasscode))
 
@@ -159,6 +163,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /support/phones/{number}/moh", s.withUser(s.adminOnly(s.support(s.assignMOH))))
 	mux.HandleFunc("POST /support/moh", s.withUser(s.adminOnly(s.support(s.uploadMOH))))
 	mux.HandleFunc("POST /support/moh/{id}/delete", s.withUser(s.adminOnly(s.support(s.deleteMOH))))
+	mux.HandleFunc("POST /support/phones/{number}/answer", s.withUser(s.adminOnly(s.support(s.savePhoneAnswer))))
+	mux.HandleFunc("POST /support/answer", s.withUser(s.adminOnly(s.support(s.saveBulkAnswer))))
+	mux.HandleFunc("POST /support/announcements", s.withUser(s.adminOnly(s.support(s.uploadAnnouncement))))
+	mux.HandleFunc("POST /support/announcements/{id}/delete", s.withUser(s.adminOnly(s.support(s.deleteAnnouncement))))
 	mux.HandleFunc("POST /support/phones/{number}/code", s.withUser(s.adminOnly(s.support(s.issueCode))))
 	mux.HandleFunc("POST /support/phones/{number}/rename", s.withUser(s.adminOnly(s.support(s.renamePhone))))
 	mux.HandleFunc("POST /support/phones/{number}/delete", s.withUser(s.adminOnly(s.support(s.deletePhone))))
@@ -177,8 +185,11 @@ func securityHeaders(next http.Handler) http.Handler {
 			h.Set("Cache-Control", "no-store")
 		}
 		limit := int64(64 << 10)
-		if r.Method == http.MethodPost && (r.URL.Path == "/moh" || r.URL.Path == "/support/moh") {
-			limit = maxUploadBytes + 1<<20 // 保留音のファイルとフォームの項目
+		if r.Method == http.MethodPost {
+			switch r.URL.Path {
+			case "/moh", "/support/moh", "/announcements", "/support/announcements":
+				limit = maxUploadBytes + 1<<20 // 音声のファイルとフォームの項目
+			}
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, limit)
 		next.ServeHTTP(w, r)
@@ -188,6 +199,9 @@ func securityHeaders(next http.Handler) http.Handler {
 // --- 画面の描画
 
 type page struct {
+	// Environment は本番以外で画面に出す環境の名前（render が入れる）
+	Environment string
+
 	Title   string
 	User    *store.User
 	IsAdmin bool
@@ -201,6 +215,7 @@ type page struct {
 }
 
 func (s *Server) render(w http.ResponseWriter, status int, name string, p page) {
+	p.Environment = s.cfg.Environment
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
 	if err := s.pages[name].ExecuteTemplate(w, "layout", p); err != nil {
@@ -225,6 +240,13 @@ var notices = map[string]string{
 	"moh_added":       "保留音を追加しました。iPhone の「設定の変更・削除」から、内線に割り当ててください。",
 	"moh_deleted":     "保留音を削除しました。割り当てていた iPhone は標準の保留音に戻ります。",
 	"moh_saved":       "保留音を変更しました。次の保留から使われます。",
+	"answer_saved":    "「電話に出られないとき」の設定を保存しました。次の着信から使われます。",
+	"answer_bulk_on":  "一括設定を保存しました。すべての iPhone に同じ設定を使います。",
+	"answer_bulk_off": "一括設定をオフにしました。iPhone ごとの設定を使います。",
+
+	"announcement_added":   "案内音声を追加しました。「電話に出られないとき」の設定で選ぶと使われます。",
+	"announcement_deleted": "案内音声を削除しました。使っていた設定は既定の案内音声に戻ります。",
+
 	"deleted":         "iPhone を削除しました。その iPhone のアプリは使えなくなります。",
 	"renamed":         "名前を変更しました。",
 	"passcode_delete": "サポート用パスコードを取り消しました。",
@@ -484,6 +506,8 @@ type phoneView struct {
 	// MOHFileID / MOHName は割り当てた保留音（空なら標準）
 	MOHFileID string
 	MOHName   string
+	// Answer は電話に出られないときの、この内線の設定（中継モードのときだけ）
+	Answer *answerForm
 }
 
 type auditView struct {
@@ -507,6 +531,12 @@ type dashboardData struct {
 	MOH        []mohView
 	MOHMax     int
 	MOHMaxMin  int
+	// AnswerBulk は一括設定を使っているか、AnswerForm は一括設定の内容（中継モードのときだけ）
+	AnswerBulk         bool
+	AnswerForm         *answerForm
+	Announcements      []announcementView
+	AnnouncementMax    int
+	AnnouncementMaxMin int
 	// Base は操作の送り先（本人は ""、管理者のサポート中は "/support"）
 	Base string
 }
@@ -527,6 +557,11 @@ var actionLabels = map[string]string{
 	"moh_added":        "保留音を追加",
 	"moh_deleted":      "保留音を削除",
 	"moh_assigned":     "保留音を変更",
+	"answer_changed":   "電話に出られないときの設定を変更",
+
+	"answer_bulk_changed":  "電話に出られないときの一括設定を変更",
+	"announcement_added":   "案内音声を追加",
+	"announcement_deleted": "案内音声を削除",
 }
 
 // displayNumber は画面に出す内線番号（利用者の PBX での番号。なければサーバー内の識別子）。
@@ -583,6 +618,9 @@ func (s *Server) dashboardFor(ctx context.Context, subject store.User, base stri
 		}
 		for i := range data.Phones {
 			data.Phones[i].MOHName = names[data.Phones[i].MOHFileID]
+		}
+		if err := s.fillAnswer(ctx, &data, subject, exts); err != nil {
+			return dashboardData{}, err
 		}
 	}
 	if p, err := s.store.GetSupportPasscode(ctx, subject.ID); err == nil && time.Now().Before(p.ExpiresAt) {
@@ -1013,34 +1051,11 @@ func (s *Server) uploadMOH(w http.ResponseWriter, r *http.Request, rc *reqCtx, s
 		http.NotFound(w, r)
 		return
 	}
-	file, header, err := r.FormFile("file")
-	if err != nil {
-		s.message(w, http.StatusBadRequest, rc, "追加できません", "保留音のファイル（WAV または MP3、20MB まで）を選んでください。")
+	converted, duration, name, problem := readAudioUpload(r, s.cfg.Web.MOHMaxDuration, "保留音")
+	if problem != "" {
+		s.message(w, http.StatusBadRequest, rc, "追加できません", problem)
 		return
 	}
-	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, maxUploadBytes+1))
-	if err != nil || len(data) > maxUploadBytes {
-		s.message(w, http.StatusBadRequest, rc, "追加できません", "ファイルが大きすぎます。20MB までのファイルを選んでください。")
-		return
-	}
-	converted, duration, err := audio.Convert(data, s.cfg.Web.MOHMaxDuration)
-	switch {
-	case errors.Is(err, audio.ErrTooLong):
-		s.message(w, http.StatusBadRequest, rc, "追加できません", fmt.Sprintf("保留音は %d 分までの長さにしてください。", int(s.cfg.Web.MOHMaxDuration/time.Minute)))
-		return
-	case errors.Is(err, audio.ErrTooShort):
-		s.message(w, http.StatusBadRequest, rc, "追加できません", "1秒以上の音声を選んでください。")
-		return
-	case err != nil:
-		s.message(w, http.StatusBadRequest, rc, "追加できません", "このファイルは読み込めません。WAV または MP3 のファイルを選んでください（M4A・AAC などは WAV か MP3 に変換してください）。")
-		return
-	}
-	name := strings.TrimSpace(r.PostFormValue("name"))
-	if name == "" {
-		name = strings.TrimSuffix(header.Filename, filepath.Ext(header.Filename))
-	}
-	name = cleanName(name, "保留音")
 	f := store.MOHFile{ID: secret.NewID(), OwnerUserID: subject.ID, Name: name, DurationMS: int(duration / time.Millisecond), Data: converted}
 	if err := s.store.CreateMOH(ctx, f, s.cfg.Web.MOHMaxFiles); err != nil {
 		if errors.Is(err, store.ErrLimit) {

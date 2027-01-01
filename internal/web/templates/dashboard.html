@@ -1,3 +1,49 @@
+{{/* 「電話に出られないとき」の入力欄。内線ごとの設定と一括設定で同じものを使う */}}
+{{define "answer-fields"}}
+{{$f := .}}
+<label>呼び出す秒数（15〜60）<input type="number" name="ring_seconds" min="15" max="60" value="{{.RingSeconds}}" required></label>
+<fieldset class="group" data-action-group>
+  <legend>出られなかったとき</legend>
+  <p class="muted">時間切れ・拒否・通話中・着信の停止中・iPhone に届かないとき</p>
+  {{with .Settings.NoAnswer}}
+  <label>動作<select name="noanswer_action" data-action>
+    <option value=""{{if eq .Kind ""}} selected{{end}}>何もしない（PBX に任せる）</option>
+    <option value="announce"{{if eq .Kind "announce"}} selected{{end}}>案内音声を流す</option>
+    <option value="forward"{{if eq .Kind "forward"}} selected{{end}}>別の番号へ転送する</option>
+  </select></label>
+  <label data-for="forward">転送先の番号<input name="noanswer_number" value="{{.Number}}" maxlength="40" inputmode="tel" autocomplete="off"></label>
+  <label data-for="announce forward">案内音声<select name="noanswer_announcement">
+    {{$id := .AnnouncementID}}{{range $f.Announcements}}<option value="{{.ID}}"{{if eq .ID $id}} selected{{end}}>{{.Name}}</option>{{end}}
+  </select></label>
+  {{end}}
+</fieldset>
+<fieldset class="group" data-action-group>
+  <legend>応答不可時間</legend>
+  <p class="muted">この時間の着信は、iPhone を鳴らさずに処理します（履歴には残り、不在着信の通知は送りません）</p>
+  {{with .Settings.Away}}
+  <label>動作<select name="away_action" data-action>
+    <option value=""{{if eq .Kind ""}} selected{{end}}>使わない</option>
+    <option value="announce"{{if eq .Kind "announce"}} selected{{end}}>案内音声を流す</option>
+    <option value="forward"{{if eq .Kind "forward"}} selected{{end}}>別の番号へ転送する</option>
+  </select></label>
+  <label data-for="forward">転送先の番号<input name="away_number" value="{{.Number}}" maxlength="40" inputmode="tel" autocomplete="off"></label>
+  <label data-for="announce forward">案内音声<select name="away_announcement">
+    {{$id := .AnnouncementID}}{{range $f.Announcements}}<option value="{{.ID}}"{{if eq .ID $id}} selected{{end}}>{{.Name}}</option>{{end}}
+  </select></label>
+  {{end}}
+  <div data-for="announce forward" class="away-rows">
+    {{range .Rows}}
+    <div class="away-row">
+      <div class="times">
+        <input type="time" name="away{{.Index}}_start" value="{{.Start}}" aria-label="開始"> 〜 <input type="time" name="away{{.Index}}_end" value="{{.End}}" aria-label="終了">
+      </div>
+      <div class="days">{{$i := .Index}}{{range .Days}}<label class="check"><input type="checkbox" name="away{{$i}}_day" value="{{.Value}}"{{if .Checked}} checked{{end}}>{{.Label}}</label>{{end}}</div>
+    </div>
+    {{end}}
+    <p class="muted">使わない行は時刻を空のままにします。終了が開始より早いときは翌日まで（例：金曜の 22:00〜07:00 は土曜の朝まで）、同じ時刻なら24時間です。</p>
+  </div>
+</fieldset>
+{{end}}
 {{define "content"}}
 {{$csrf := .CSRF}}{{$base := .Data.Base}}{{$data := .Data}}
 <section class="card">
@@ -32,6 +78,7 @@
         {{if eq .PBXState "online"}}<span class="tag ok">PBX に接続中</span>{{else if eq .PBXState "offline"}}<span class="tag warn">PBX に届きません</span>{{end}}
       </div>
       {{if $data.MOHEnabled}}<p class="muted">保留音：{{if .MOHName}}{{.MOHName}}{{else}}標準{{end}}</p>{{end}}
+      {{with .Answer}}<p class="muted">電話に出られないとき：{{if $data.AnswerBulk}}一括設定を使用中{{else}}{{.Summary}}{{end}}</p>{{end}}
       {{if .Enrolled}}
       <p class="status ok">登録済み：{{.DeviceName}}{{if .AppVersion}}（アプリ {{.AppVersion}}）{{end}}・{{datetime .EnrolledAt}}</p>
       {{if not .PushReady}}<p class="status warn">着信の準備ができていません。アプリを一度開いてください。</p>{{end}}
@@ -44,6 +91,19 @@
           <input type="hidden" name="csrf" value="{{$csrf}}">
           <button class="primary">{{if .Enrolled}}登録コードを再発行（機種変更）{{else}}登録コードを発行{{end}}</button>
         </form>
+        {{if .Answer}}
+        <details>
+          <summary>電話に出られないとき</summary>
+          {{if $data.AnswerBulk}}<p class="status warn">一括設定を使っているため、ここでは変えられません。この iPhone だけの設定を使うには、下の「一括設定」をオフにしてください（ここの内容は残っています）。</p>{{end}}
+          <form method="post" action="{{$base}}/phones/{{.Number}}/answer" class="grid">
+            <input type="hidden" name="csrf" value="{{$csrf}}">
+            <fieldset class="all grid"{{if $data.AnswerBulk}} disabled{{end}}>
+              {{template "answer-fields" .Answer}}
+              <button class="primary">この iPhone の設定を保存</button>
+            </fieldset>
+          </form>
+        </details>
+        {{end}}
         <details>
           <summary>設定の変更・削除</summary>
           <form method="post" action="{{$base}}/phones/{{.Number}}/rename" class="row">
@@ -108,6 +168,61 @@
   <p class="muted">iPhone は {{.Data.Max}} 台まで作成できます。</p>
   {{end}}
 </section>
+
+{{if .Data.AnswerForm}}
+<section class="card">
+  <h2>電話に出られないとき</h2>
+  <p>着信に出られないときに、発信者へ案内音声を流すか、別の番号へ転送できます。iPhone ごとの設定は、上の一覧の「電話に出られないとき」で変えられます。</p>
+  <h3>一括設定</h3>
+  <p class="status{{if .Data.AnswerBulk}} ok{{end}}">{{if .Data.AnswerBulk}}使用中：{{.Data.AnswerForm.Summary}}{{else}}オフ（iPhone ごとの設定を使っています）{{end}}</p>
+  <form method="post" action="{{$base}}/answer" class="grid">
+    <input type="hidden" name="csrf" value="{{$csrf}}">
+    <label class="check"><input type="checkbox" name="bulk" value="1" data-toggles="bulk-fields"{{if .Data.AnswerBulk}} checked{{end}}>すべての iPhone に同じ設定を使う</label>
+    <fieldset class="all grid" id="bulk-fields">
+      {{template "answer-fields" .Data.AnswerForm}}
+    </fieldset>
+    <button class="primary">一括設定を保存</button>
+  </form>
+  <ul class="muted notes">
+    <li>案内音声を流すと、PBX からは電話に出たように見えます。<strong>呼び出しグループ（同時に鳴らす内線）に入れている内線では「何もしない」にしてください</strong>。ほかの人が出る前に、案内音声が電話を取ってしまいます。</li>
+    <li>PBX 側の呼び出し時間が「呼び出す秒数」より短いと、案内や転送の前に PBX が呼び出しを終えます。転送では、さらに最長30秒、転送先を呼び出します。</li>
+    <li>転送は、その内線からあなたの PBX への発信として行います（外線への転送は、PBX の発信ルートと通話料に従います）。つながらなければ、選んだ案内音声を流します。</li>
+  </ul>
+
+  <h3>案内音声</h3>
+  <ul class="phones">
+    {{range .Data.Announcements}}
+    <li class="phone">
+      <div class="phone-head"><strong>{{.Name}}</strong><span class="muted">{{.Duration}}</span></div>
+      <p class="muted">{{if .UsedBy}}使用中：{{range $i, $n := .UsedBy}}{{if $i}}、{{end}}{{$n}}{{end}}{{else}}使っていません{{end}}</p>
+      <div class="actions">
+        {{if eq $base ""}}<audio controls preload="none" src="/announcements/{{if .Default}}default{{else}}{{.ID}}{{end}}/audio"></audio>{{end}}
+        {{if not .Default}}
+        <form method="post" action="{{$base}}/announcements/{{.ID}}/delete" class="inline" data-confirm="案内音声「{{.Name}}」を削除します。使っている設定は既定の案内音声に戻ります。よろしいですか？">
+          <input type="hidden" name="csrf" value="{{$csrf}}">
+          <button class="small danger">削除</button>
+        </form>
+        {{end}}
+      </div>
+    </li>
+    {{end}}
+  </ul>
+  {{if le (len .Data.Announcements) .Data.AnnouncementMax}}
+  <details>
+    <summary>案内音声を追加</summary>
+    <form method="post" action="{{$base}}/announcements" enctype="multipart/form-data" class="grid">
+      <input type="hidden" name="csrf" value="{{$csrf}}">
+      <label>名前（省略時はファイル名）<input name="name" maxlength="40"></label>
+      <label>ファイル（WAV・MP3）<input type="file" name="file" accept=".wav,.mp3,audio/wav,audio/x-wav,audio/mpeg" required></label>
+      <button class="primary">追加</button>
+    </form>
+    <p class="muted">20MB・{{.Data.AnnouncementMaxMin}}分まで、{{.Data.AnnouncementMax}}個まで登録できます。電話の音質（8kHz・モノラル）に変換し、音量をそろえて保存します。追加したら、設定の「案内音声」で選んでください。</p>
+  </details>
+  {{else}}
+  <p class="muted">案内音声は {{.Data.AnnouncementMax}} 個まで登録できます。</p>
+  {{end}}
+</section>
+{{end}}
 
 {{if .Data.MOHEnabled}}
 <section class="card">

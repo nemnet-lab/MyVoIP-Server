@@ -48,6 +48,27 @@
     }
   });
 
+  // 選んだ動作に関係のない入力欄を隠す（隠した欄の値も送る。保存した番号や音声は動作を変えても残る）
+  var updateGroup = function (group) {
+    var kind = group.querySelector("[data-action]").value;
+    group.querySelectorAll("[data-for]").forEach(function (el) {
+      el.hidden = el.getAttribute("data-for").split(" ").indexOf(kind) < 0;
+    });
+  };
+  document.querySelectorAll("[data-action-group]").forEach(updateGroup);
+  // チェックを入れたときだけ使える入力欄（一括設定）
+  var updateToggle = function (box) {
+    document.getElementById(box.getAttribute("data-toggles")).disabled = !box.checked;
+  };
+  document.querySelectorAll("[data-toggles]").forEach(updateToggle);
+  document.addEventListener("change", function (event) {
+    if (event.target.hasAttribute("data-action")) {
+      updateGroup(event.target.closest("[data-action-group]"));
+    } else if (event.target.hasAttribute("data-toggles")) {
+      updateToggle(event.target);
+    }
+  });
+
   // 読み取り専用の入力欄はタップで全体を選択する
   document.addEventListener("focusin", function (event) {
     if (event.target.classList && event.target.classList.contains("copy-source")) {

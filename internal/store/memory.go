@@ -23,6 +23,9 @@ type Memory struct {
 	passcodes map[string]SupportPasscode
 	audit     []AuditEntry
 	moh       map[string]MOHFile
+
+	announcements map[string]MOHFile
+	answers       map[AnswerScope]AnswerSettings
 }
 
 func NewMemory() *Memory {
@@ -37,6 +40,9 @@ func NewMemory() *Memory {
 		sessions:   map[string]WebSession{},
 		passcodes:  map[string]SupportPasscode{},
 		moh:        map[string]MOHFile{},
+
+		announcements: map[string]MOHFile{},
+		answers:       map[AnswerScope]AnswerSettings{},
 	}
 }
 
@@ -509,6 +515,7 @@ func (m *Memory) DeleteExtension(_ context.Context, number string) error {
 		return ErrNotFound
 	}
 	delete(m.extensions, number)
+	delete(m.answers, AnswerScope{Extension: number})
 	for id, d := range m.devices {
 		if d.Extension == number {
 			delete(m.devices, id)
@@ -553,6 +560,7 @@ func (m *Memory) ReleaseExtension(_ context.Context, number string, now time.Tim
 	}
 	e.OwnerUserID, e.Label, e.AssignedAt, e.MOHFileID = "", "", nil, ""
 	m.extensions[number] = e
+	delete(m.answers, AnswerScope{Extension: number})
 	for id, d := range m.devices {
 		if d.Extension == number && d.RevokedAt == nil {
 			d.RevokedAt = &now
@@ -656,14 +664,14 @@ func (m *Memory) ListAudit(_ context.Context, userID string, limit int) ([]Audit
 	return list, nil
 }
 
-func (m *Memory) CreateMOH(_ context.Context, f MOHFile, max int) error {
+func (m *Memory) createAudio(files map[string]MOHFile, f MOHFile, max int) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if _, ok := m.users[f.OwnerUserID]; !ok {
 		return ErrNotFound
 	}
 	count := 0
-	for _, x := range m.moh {
+	for _, x := range files {
 		if x.OwnerUserID == f.OwnerUserID {
 			count++
 		}
@@ -673,34 +681,27 @@ func (m *Memory) CreateMOH(_ context.Context, f MOHFile, max int) error {
 	}
 	f.SizeBytes, f.CreatedAt = len(f.Data), time.Now()
 	f.Data = append([]byte(nil), f.Data...)
-	m.moh[f.ID] = f
+	files[f.ID] = f
 	return nil
 }
 
-func (m *Memory) GetMOH(_ context.Context, id string) (MOHFile, error) {
+func (m *Memory) audio(files map[string]MOHFile, id string) (MOHFile, []byte, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	f, ok := m.moh[id]
+	f, ok := files[id]
 	if !ok {
-		return MOHFile{}, ErrNotFound
+		return MOHFile{}, nil, ErrNotFound
 	}
+	data := append([]byte(nil), f.Data...)
 	f.Data = nil
-	return f, nil
+	return f, data, nil
 }
 
-func (m *Memory) GetMOHData(_ context.Context, id string) ([]byte, error) {
+func (m *Memory) listAudio(files map[string]MOHFile, match func(MOHFile) bool) []MOHFile {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	f, ok := m.moh[id]
-	if !ok {
-		return nil, ErrNotFound
-	}
-	return append([]byte(nil), f.Data...), nil
-}
-
-func (m *Memory) listMOH(match func(MOHFile) bool) []MOHFile {
 	var list []MOHFile
-	for _, f := range m.moh {
+	for _, f := range files {
 		if match(f) {
 			f.Data = nil
 			list = append(list, f)
@@ -715,16 +716,104 @@ func (m *Memory) listMOH(match func(MOHFile) bool) []MOHFile {
 	return list
 }
 
+func (m *Memory) CreateMOH(_ context.Context, f MOHFile, max int) error {
+	return m.createAudio(m.moh, f, max)
+}
+
+func (m *Memory) GetMOH(_ context.Context, id string) (MOHFile, error) {
+	f, _, err := m.audio(m.moh, id)
+	return f, err
+}
+
+func (m *Memory) GetMOHData(_ context.Context, id string) ([]byte, error) {
+	_, data, err := m.audio(m.moh, id)
+	return data, err
+}
+
 func (m *Memory) ListMOHByOwner(_ context.Context, userID string) ([]MOHFile, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.listMOH(func(f MOHFile) bool { return f.OwnerUserID == userID }), nil
+	return m.listAudio(m.moh, func(f MOHFile) bool { return f.OwnerUserID == userID }), nil
 }
 
 func (m *Memory) ListAllMOH(_ context.Context) ([]MOHFile, error) {
+	return m.listAudio(m.moh, func(MOHFile) bool { return true }), nil
+}
+
+func (m *Memory) CreateAnnouncement(_ context.Context, f MOHFile, max int) error {
+	return m.createAudio(m.announcements, f, max)
+}
+
+func (m *Memory) GetAnnouncement(_ context.Context, id string) (MOHFile, error) {
+	f, _, err := m.audio(m.announcements, id)
+	return f, err
+}
+
+func (m *Memory) GetAnnouncementData(_ context.Context, id string) ([]byte, error) {
+	_, data, err := m.audio(m.announcements, id)
+	return data, err
+}
+
+func (m *Memory) ListAnnouncementsByOwner(_ context.Context, userID string) ([]MOHFile, error) {
+	return m.listAudio(m.announcements, func(f MOHFile) bool { return f.OwnerUserID == userID }), nil
+}
+
+func (m *Memory) ListAllAnnouncements(_ context.Context) ([]MOHFile, error) {
+	return m.listAudio(m.announcements, func(MOHFile) bool { return true }), nil
+}
+
+func (m *Memory) DeleteAnnouncement(_ context.Context, id string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.listMOH(func(MOHFile) bool { return true }), nil
+	if _, ok := m.announcements[id]; !ok {
+		return ErrNotFound
+	}
+	delete(m.announcements, id)
+	for scope, s := range m.answers {
+		if s.NoAnswer.AnnouncementID == id {
+			s.NoAnswer.AnnouncementID = ""
+		}
+		if s.Away.AnnouncementID == id {
+			s.Away.AnnouncementID = ""
+		}
+		m.answers[scope] = s
+	}
+	return nil
+}
+
+func (m *Memory) GetAnswerSettings(_ context.Context, scope AnswerScope) (AnswerSettings, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.answers[scope], nil
+}
+
+func (m *Memory) SaveAnswerSettings(_ context.Context, scope AnswerScope, s AnswerSettings) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	owner := scope.UserID
+	if scope.Extension != "" {
+		owner = m.extensions[scope.Extension].OwnerUserID
+	}
+	if _, ok := m.users[owner]; !ok {
+		return ErrNotFound
+	}
+	for _, id := range []string{s.NoAnswer.AnnouncementID, s.Away.AnnouncementID} {
+		if id != "" && m.announcements[id].OwnerUserID != owner {
+			return ErrNotFound
+		}
+	}
+	m.answers[scope] = s
+	return nil
+}
+
+func (m *Memory) SetUserAnswerBulk(_ context.Context, userID string, bulk bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	u, ok := m.users[userID]
+	if !ok {
+		return ErrNotFound
+	}
+	u.AnswerBulk = bulk
+	m.users[userID] = u
+	return nil
 }
 
 func (m *Memory) DeleteMOH(_ context.Context, id string) error {

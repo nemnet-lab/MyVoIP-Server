@@ -184,3 +184,41 @@ func TestSyncWritesUsersHoldMusic(t *testing.T) {
 		t.Fatal("deleted hold music is still configured")
 	}
 }
+
+// 案内音声は、書き出した場所と ARI で再生するメディアの場所が一致し、消すとファイルもなくなる
+func TestSyncWritesAnnouncements(t *testing.T) {
+	ctx := context.Background()
+	box, _ := secret.NewBox(secret.NewKey())
+	st, dir := store.NewMemory(), t.TempDir()
+	if _, err := st.UpsertDiscordUser(ctx, store.User{ID: "u-1", DiscordID: "d1"}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	const id = "0f8fad5b-d9cb-469f-a165-70867728950e"
+	if err := st.CreateAnnouncement(ctx, store.MOHFile{ID: id, OwnerUserID: "u-1", Name: "案内", Data: []byte("RIFF-guide")}, 5); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := Sync(ctx, st, box, Options{}, dir, nil); err != nil || len(result.Skipped) > 0 {
+		t.Fatal(err, result.Skipped)
+	}
+	file := func(id string) string {
+		return filepath.Join(dir, strings.TrimPrefix(AnnouncementMedia(id), "sound:"+DefaultAsteriskDir)) + ".wav"
+	}
+	if b, err := os.ReadFile(file(id)); err != nil || string(b) != "RIFF-guide" {
+		t.Fatalf("%q %v", b, err)
+	}
+	if b, err := os.ReadFile(file("")); err != nil || !strings.HasPrefix(string(b), "RIFF") {
+		t.Fatalf("default announcement: %v", err)
+	}
+	if err := st.DeleteAnnouncement(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Sync(ctx, st, box, Options{}, dir, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(file(id)); !os.IsNotExist(err) {
+		t.Fatal("deleted announcement remains")
+	}
+	if _, err := os.Stat(file("")); err != nil {
+		t.Fatal("default announcement was removed")
+	}
+}

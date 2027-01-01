@@ -54,6 +54,8 @@ services:
       DATABASE_URL: postgres://myvoip:${DB_PASSWORD}@db:5432/myvoip?sslmode=disable
       APNS_KEY_FILE: /run/secrets/apns.p8
       RELAY_CONFIG_DIR: /srv/asterisk-myvoip
+      # 画面に出す環境の名前。GitHub Actions の反映では、反映処理が持つブランチ名（develop / main）から決まる
+      MYVOIP_ENVIRONMENT: ${MYVOIP_ENVIRONMENT:-${DEPLOY_BRANCH:-}}
       TZ: Asia/Tokyo
     volumes:
       - ./secrets:/run/secrets:ro

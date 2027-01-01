@@ -60,6 +60,9 @@ type Config struct {
 	// AllowedClients は API に接続できるクライアントのアドレス帯（MYVOIP_ALLOWED_CLIENT_CIDRS）
 	AllowedClients []netip.Prefix
 
+	// Environment は Web 管理画面に目印として出す環境の名前（本番は空）
+	Environment string
+
 	// Web 管理画面（DISCORD_CLIENT_ID を設定すると有効になる）
 	Web WebConfig
 }
@@ -111,6 +114,18 @@ func envInt(key string, def int) int {
 	return def
 }
 
+// environmentName は MYVOIP_ENVIRONMENT（反映したブランチ名でもよい）を画面に出す名前にする。
+// 指定がないときは本番とみなす（本番に開発用の目印を出さない）。
+func environmentName(v string) string {
+	switch strings.ToLower(v) {
+	case "", "main", "production":
+		return ""
+	case "develop", "development":
+		return "開発環境"
+	}
+	return v
+}
+
 // list はカンマ区切りの値を分ける。
 func list(v string) []string {
 	var out []string
@@ -159,6 +174,7 @@ func Load(requireRuntime bool) (Config, error) {
 		UpstreamSIPHost:     env("UPSTREAM_SIP_HOST", ""),
 		UpstreamSIPPort:     envInt("UPSTREAM_SIP_PORT", 5060),
 		APNSEndpoint:        strings.TrimRight(env("APNS_ENDPOINT", ""), "/"),
+		Environment:         environmentName(env("MYVOIP_ENVIRONMENT", "")),
 	}
 
 	c.Web = WebConfig{
