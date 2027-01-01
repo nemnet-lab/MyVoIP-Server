@@ -21,6 +21,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/nemnet-lab/MyVoIP-Server/internal/audio"
 	"github.com/nemnet-lab/MyVoIP-Server/internal/secret"
 	"github.com/nemnet-lab/MyVoIP-Server/internal/store"
 )
@@ -40,6 +41,25 @@ const DefaultAsteriskDir = "/etc/asterisk/myvoip"
 
 // MOHClass は保留音の Asterisk のクラス名。
 func MOHClass(id string) string { return "myvoip-moh-" + id }
+
+// announceDir は共有ディレクトリの中の、案内音声の置き場所。
+const announceDir = "announce"
+
+// defaultAnnouncement は既定の案内音声のディレクトリ名。
+const defaultAnnouncement = "default"
+
+// AnnouncementMedia は案内音声（id が空なら既定の案内音声）を ARI で再生するときのメディア。
+func AnnouncementMedia(id string) string {
+	if id == "" {
+		id = defaultAnnouncement
+	}
+	return "sound:" + DefaultAsteriskDir + "/" + announceDir + "/" + id + "/guide"
+}
+
+// ForwardEndpoint は内線から PBX の番号（転送先）へ、その内線からの発信として発呼するときの宛先。
+func ForwardEndpoint(extension, number string) string {
+	return "PJSIP/" + number + "@" + UpstreamEndpoint(extension)
+}
 
 // safeMOHID はファイル名・設定に使ってよい保留音の ID（サーバーが作る UUID）。
 var safeMOHID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
@@ -298,6 +318,11 @@ func Sync(ctx context.Context, st store.Store, box *secret.Box, opts Options, di
 	if err != nil {
 		return result, err
 	}
+	announcements, skipped, err := syncAnnouncements(ctx, st, dir)
+	if err != nil {
+		return result, err
+	}
+	result.Skipped = append(result.Skipped, skipped...)
 	content, skipped := Render(exts, box, opts)
 	result.Skipped = append(result.Skipped, skipped...)
 	if err := Write(dir, content); err != nil {
@@ -310,8 +335,9 @@ func Sync(ctx context.Context, st store.Store, box *secret.Box, opts Options, di
 			}
 		}
 	}
-	// 消した保留音の音声は、新しい設定を読ませてから消す
-	removeStaleMOH(dir, opts.MOH)
+	// 消した音声は、新しい設定を読ませてから消す
+	removeStale(filepath.Join(dir, "moh"), opts.MOH)
+	removeStale(filepath.Join(dir, announceDir), announcements)
 	return result, nil
 }
 
@@ -342,9 +368,6 @@ func syncMOH(ctx context.Context, st store.Store, opts Options, dir string) (map
 				skipped = append(skipped, fmt.Sprintf("moh %s: %v", f.ID, err))
 				continue
 			}
-			if err := os.MkdirAll(mohDir, 0o755); err != nil {
-				return nil, nil, err
-			}
 			if err := writeFile(mohDir, "hold.wav", data); err != nil {
 				return nil, nil, err
 			}
@@ -358,14 +381,49 @@ func syncMOH(ctx context.Context, st store.Store, opts Options, dir string) (map
 	return available, skipped, nil
 }
 
-func removeStaleMOH(dir string, keep map[string]bool) {
-	entries, err := os.ReadDir(filepath.Join(dir, "moh"))
+// syncAnnouncements は案内音声を共有ディレクトリに書き出す（ARI でファイルを直接再生するので、設定はいらない）。
+// 既定の案内音声は、版が変わったら新しいものになるよう毎回書く。
+func syncAnnouncements(ctx context.Context, st store.Store, dir string) (map[string]bool, []string, error) {
+	files, err := st.ListAllAnnouncements(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := writeFile(filepath.Join(dir, announceDir, defaultAnnouncement), "guide.wav", audio.DefaultAnnouncement); err != nil {
+		return nil, nil, err
+	}
+	available := map[string]bool{}
+	var skipped []string
+	for _, f := range files {
+		if !safeMOHID.MatchString(f.ID) {
+			skipped = append(skipped, fmt.Sprintf("announcement %q: invalid id", f.ID))
+			continue
+		}
+		available[f.ID] = true
+		fileDir := filepath.Join(dir, announceDir, f.ID)
+		if _, err := os.Stat(filepath.Join(fileDir, "guide.wav")); err == nil {
+			continue
+		}
+		data, err := st.GetAnnouncementData(ctx, f.ID)
+		if err != nil {
+			skipped = append(skipped, fmt.Sprintf("announcement %s: %v", f.ID, err))
+			continue
+		}
+		if err := writeFile(fileDir, "guide.wav", data); err != nil {
+			return nil, nil, err
+		}
+	}
+	return available, skipped, nil
+}
+
+// removeStale は、DB にない音声のディレクトリ（名前が ID のもの）を消す。
+func removeStale(root string, keep map[string]bool) {
+	entries, err := os.ReadDir(root)
 	if err != nil {
 		return
 	}
 	for _, e := range entries {
 		if e.IsDir() && safeMOHID.MatchString(e.Name()) && !keep[e.Name()] {
-			_ = os.RemoveAll(filepath.Join(dir, "moh", e.Name()))
+			_ = os.RemoveAll(filepath.Join(root, e.Name()))
 		}
 	}
 }

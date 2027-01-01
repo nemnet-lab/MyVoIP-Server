@@ -43,7 +43,8 @@ type Extension struct {
 	MOHFileID string
 }
 
-// MOHFile は利用者の保留音（8kHz・モノラル・16bit の WAV）。Data は GetMOHData でだけ読む。
+// MOHFile は利用者の音声（保留音・案内音声。8kHz・モノラル・16bit の WAV）。
+// Data は GetMOHData・GetAnnouncementData でだけ読む。
 type MOHFile struct {
 	ID          string
 	OwnerUserID string
@@ -66,6 +67,8 @@ type User struct {
 	// PBXHost / PBXPort は利用者の PBX の SIP の接続先（中継用 Asterisk から見たアドレス）。空なら未設定
 	PBXHost string
 	PBXPort int
+	// AnswerBulk は「電話に出られないとき」の一括設定を、すべての内線に使うか
+	AnswerBulk bool
 }
 
 // WebSession は Web 管理画面のログイン状態（Cookie にはトークン、DB にはハッシュ）。
@@ -257,6 +260,21 @@ type Store interface {
 	// SetExtensionMOH は内線に保留音を割り当てる（mohID が空なら標準に戻す）。
 	// 内線の持ち主の保留音でなければ ErrNotFound（他人の保留音は割り当てられない）。
 	SetExtensionMOH(ctx context.Context, number, mohID string) error
+
+	// 案内音声（電話に出られないときに発信者へ流す音声）。保留音と同じ形で、別に保存する。
+	CreateAnnouncement(ctx context.Context, m MOHFile, max int) error
+	GetAnnouncement(ctx context.Context, id string) (MOHFile, error)
+	GetAnnouncementData(ctx context.Context, id string) ([]byte, error)
+	ListAnnouncementsByOwner(ctx context.Context, userID string) ([]MOHFile, error)
+	ListAllAnnouncements(ctx context.Context) ([]MOHFile, error)
+	// DeleteAnnouncement は案内音声を消す（使っていた設定は既定の案内音声に戻る）。
+	DeleteAnnouncement(ctx context.Context, id string) error
+
+	// GetAnswerSettings は電話に出られないときの設定を返す（保存していなければゼロ値）。
+	GetAnswerSettings(ctx context.Context, scope AnswerScope) (AnswerSettings, error)
+	// SaveAnswerSettings は設定を保存する。対象がない、または持ち主の案内音声でなければ ErrNotFound。
+	SaveAnswerSettings(ctx context.Context, scope AnswerScope, s AnswerSettings) error
+	SetUserAnswerBulk(ctx context.Context, userID string, bulk bool) error
 
 	AddAudit(ctx context.Context, a AuditEntry) error
 	ListAudit(ctx context.Context, userID string, limit int) ([]AuditEntry, error)

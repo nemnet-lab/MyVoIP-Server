@@ -158,3 +158,19 @@ code.big { font-size: 1.6rem; letter-spacing: 0.08em; }
 
 audio { max-width: 100%; height: 36px; }
 input[type="file"] { padding: 6px; }
+
+/* 電話に出られないとき */
+fieldset { min-width: 0; margin: 0; }
+fieldset.all { border: none; padding: 0; }
+fieldset.group { display: grid; gap: 12px; border: 1px solid var(--border); border-radius: 8px; padding: 12px; }
+fieldset.group legend { font-weight: 600; padding: 0 4px; }
+fieldset.group p { margin: 0; }
+/* 一括設定を使っているあいだの、変えられない設定 */
+fieldset.all:disabled { opacity: 0.5; filter: grayscale(1); }
+fieldset.all:disabled * { cursor: not-allowed; }
+[hidden] { display: none !important; }
+.away-rows { display: grid; gap: 12px; }
+.away-row { display: grid; gap: 4px; }
+.days { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.days label.check { gap: 4px; }
+ul.notes { padding-left: 1.2em; }

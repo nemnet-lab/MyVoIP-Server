@@ -91,6 +91,15 @@ type Options struct {
 	DialExtensionNumber bool
 	// DeviceStasisWait は作成した端末レッグが Stasis に入るのを待つ上限
 	DeviceStasisWait time.Duration
+	// AnnouncementMedia は案内音声（空なら既定の案内音声）の ARI のメディア、ForwardEndpoint は内線から転送先への発呼先を返す。
+	// どちらもあるとき（中継モード）だけ、電話に出られないときの案内音声・転送を使う
+	AnnouncementMedia func(id string) string
+	ForwardEndpoint   func(extension, number string) string
+	// ForwardTimeout は転送先を呼び出す時間、AnnouncementDelay は応答してから案内音声を流すまでの間
+	ForwardTimeout    time.Duration
+	AnnouncementDelay time.Duration
+	// Now は応答不可時間の判定に使う現在時刻（試験で差し替える）
+	Now func() time.Time
 }
 
 // dialEndpoint は端末レッグを発呼する PJSIP エンドポイント名。
@@ -114,6 +123,9 @@ type Controller struct {
 	subs      map[string]map[chan Status]struct{}
 	// deviceInStasis は作成した端末レッグが Stasis に入ったことを dialDevice に知らせる
 	deviceInStasis map[string]chan struct{}
+	// fallbacks は案内音声・転送中の発信側（fallback.go）。fallbackByChannel はチャネルから引く
+	fallbacks         map[string]*fallback
+	fallbackByChannel map[string]string
 
 	// contacts は ContactStatusChange イベントで知った PJSIP の登録先（エンドポイント名 → Contact URI の集合）
 	contactsMu sync.Mutex
@@ -193,6 +205,8 @@ type active struct {
 	testTimer      *time.Timer
 	// testStep はテスト着信の進み具合（1: ガイダンス 2: 録音 3: 録音の再生）
 	testStep int
+	// noAnswer は出られなかったときの動作（着信した時点の設定）
+	noAnswer store.AnswerAction
 }
 
 func New(st store.Store, a ARI, p Pusher, log *slog.Logger, opts Options) *Controller {
@@ -211,6 +225,15 @@ func New(st store.Store, a ARI, p Pusher, log *slog.Logger, opts Options) *Contr
 	if opts.DeviceStasisWait == 0 {
 		opts.DeviceStasisWait = 2 * time.Second
 	}
+	if opts.ForwardTimeout == 0 {
+		opts.ForwardTimeout = 30 * time.Second
+	}
+	if opts.AnnouncementDelay == 0 {
+		opts.AnnouncementDelay = 700 * time.Millisecond
+	}
+	if opts.Now == nil {
+		opts.Now = time.Now
+	}
 	return &Controller{
 		store: st, ari: a, push: p, log: log, opts: opts,
 		calls:     map[string]*active{},
@@ -219,6 +242,9 @@ func New(st store.Store, a ARI, p Pusher, log *slog.Logger, opts Options) *Contr
 		contacts:  map[string]map[string]struct{}{},
 
 		deviceInStasis: map[string]chan struct{}{},
+
+		fallbacks:         map[string]*fallback{},
+		fallbackByChannel: map[string]string{},
 
 		seenEvents:  map[string]time.Time{},
 		seenCallers: map[string]time.Time{},
@@ -295,6 +321,11 @@ func (c *Controller) HandleEvent(ev ari.Event) {
 			c.onDeviceInStasis(ev.Args[1], ev.Channel.ID)
 			return
 		}
+		if len(ev.Args) >= 2 && ev.Args[0] == "forward" {
+			// 転送先のチャネルも、端末レッグと同じく作成時に Stasis へ入る
+			c.onForwardInStasis(ev.Channel.ID)
+			return
+		}
 		ext := ev.Channel.Dialplan.Exten
 		if len(ev.Args) >= 1 && ev.Args[0] != "" {
 			ext = ev.Args[0]
@@ -336,6 +367,9 @@ func (c *Controller) HandleEvent(ev ari.Event) {
 			if ev.Playback.State == "failed" {
 				c.log.Warn("playback failed (sound file missing?)", "playback_id", ev.Playback.ID, "media", ev.Playback.MediaURI)
 			}
+			if c.onAnnouncementFinished(*ev.Playback) {
+				return
+			}
 			c.onPlaybackFinished(ev.Playback.ID)
 		}
 	case "RecordingStarted", "RecordingFinished", "RecordingFailed":
@@ -359,10 +393,15 @@ func (c *Controller) onIncoming(ch ari.Channel, extension string) {
 		_ = c.ari.Hangup(ctx, ch.ID, "no_answer")
 		return
 	}
+	settings := c.answerSettings(ctx, ext)
 	device, err := c.store.ActiveDeviceForExtension(ctx, extension)
+	if settings.AwayAt(c.opts.Now()) {
+		c.onAwayIncoming(ctx, ch, ext, device, settings.Away)
+		return
+	}
 	if err != nil {
 		log.Warn("incoming call but no enrolled device")
-		_ = c.ari.Hangup(ctx, ch.ID, "no_answer")
+		c.rejectIncoming(ctx, secret.NewID(), ch, ext, settings.NoAnswer, "no_answer")
 		return
 	}
 
@@ -370,6 +409,9 @@ func (c *Controller) onIncoming(ch ari.Channel, extension string) {
 	ringTimeout := c.opts.RingTimeout
 	if ext.RingTimeoutSeconds >= 15 && ext.RingTimeoutSeconds <= 60 {
 		ringTimeout = time.Duration(ext.RingTimeoutSeconds) * time.Second
+	}
+	if settings.RingSeconds >= 15 && settings.RingSeconds <= 60 {
+		ringTimeout = time.Duration(settings.RingSeconds) * time.Second
 	}
 	call := store.Call{
 		ID:            secret.NewID(),
@@ -403,11 +445,11 @@ func (c *Controller) onIncoming(ch ari.Channel, extension string) {
 		c.addHistoryLocked(ctx, call)
 		c.mu.Unlock()
 		log.Info("incoming call rejected early", "reason", reject)
-		_ = c.ari.Hangup(ctx, ch.ID, hangupReason)
+		c.rejectIncoming(ctx, call.ID, ch, ext, settings.NoAnswer, hangupReason)
 		return
 	}
 	call.State = StatePushing
-	a := &active{call: call, device: device, endpoint: c.dialEndpoint(ext)}
+	a := &active{call: call, device: device, endpoint: c.dialEndpoint(ext), noAnswer: settings.NoAnswer}
 	c.calls[call.ID] = a
 	c.byChannel[ch.ID] = call.ID
 	_ = c.store.SaveCall(ctx, call)
@@ -420,6 +462,33 @@ func (c *Controller) onIncoming(ch ari.Channel, extension string) {
 		log.Warn("ring indication failed", "error", err)
 	}
 	go c.sendPush(call.ID)
+}
+
+// rejectIncoming は iPhone を呼び出さずに終える着信を、案内音声・転送に回すか、PBX に理由を返して切る。
+func (c *Controller) rejectIncoming(ctx context.Context, callID string, ch ari.Channel, ext store.Extension, action store.AnswerAction, hangupReason string) {
+	if action.Kind == store.ActionNone {
+		_ = c.ari.Hangup(ctx, ch.ID, hangupReason)
+		return
+	}
+	c.mu.Lock()
+	f := c.beginFallbackLocked(callID, ext.Number, ch, action, hangupReason)
+	c.mu.Unlock()
+	c.startFallback(f)
+}
+
+// onAwayIncoming は応答不可時間の着信。iPhone は呼び出さず（Push も不在着信の通知も送らない）、履歴にだけ残す。
+func (c *Controller) onAwayIncoming(ctx context.Context, ch ari.Channel, ext store.Extension, device store.Device, action store.AnswerAction) {
+	now := time.Now()
+	call := store.Call{
+		ID: secret.NewID(), DeviceID: device.ID, Extension: ext.Number, CallerNumber: ch.Caller.Number, CallerName: ch.Caller.Name,
+		State: StateEnded, EndReason: ReasonAway, CallerChannel: ch.ID, CreatedAt: now, ExpiresAt: now, EndedAt: &now,
+	}
+	_ = c.store.SaveCall(ctx, call)
+	c.mu.Lock()
+	c.addHistoryLocked(ctx, call)
+	c.mu.Unlock()
+	c.log.Info("incoming call during away hours", "call_id", call.ID, "extension", ext.Number)
+	c.rejectIncoming(ctx, call.ID, ch, ext, action, "busy")
 }
 
 // sendPush は VoIP Push を1回送る（無制限再送はしない: 03 §5.3）。
@@ -699,6 +768,9 @@ func (c *Controller) onDeviceInStasis(callID, channelID string) {
 
 // onDeviceUp は端末レッグのチャネルが Up になった（端末が応答した）。
 func (c *Controller) onDeviceUp(channelID string) {
+	if c.onForwardUp(channelID) {
+		return
+	}
 	c.mu.Lock()
 	callID := c.byChannel[channelID]
 	a := c.calls[callID]
@@ -768,6 +840,9 @@ func (c *Controller) onDeviceAnswered(callID, channelID string) {
 
 // onChannelGone は発信側・端末レッグの切断。
 func (c *Controller) onChannelGone(channelID string, cause int, destroyed bool) {
+	if c.onFallbackChannelGone(channelID, destroyed) {
+		return
+	}
 	ctx, cancel := ctxTimeout()
 	defer cancel()
 	c.mu.Lock()
@@ -1090,10 +1165,18 @@ func (c *Controller) endLocked(ctx context.Context, a *active, reason string) []
 
 	call, device, bridgeID := a.call, a.device, a.bridgeID
 	var effects []func()
+	// 出られなかった着信は、発信側を切らずに案内音声・転送へ引き継ぐ
+	var next *fallback
+	if a.noAnswer.Kind != store.ActionNone && !call.IsTest && !wasConnected && call.CallerChannel != "" && fallbackReason(reason) {
+		caller := ari.Channel{ID: call.CallerChannel, Caller: ari.Caller{Number: call.CallerNumber, Name: call.CallerName}}
+		next = c.beginFallbackLocked(call.ID, call.Extension, caller, a.noAnswer, callerHangupReason(reason))
+	}
 	effects = append(effects, func() {
 		ctx, cancel := ctxTimeout()
 		defer cancel()
-		if call.CallerChannel != "" && reason != ReasonCallerCancelled {
+		if next != nil {
+			c.startFallback(next)
+		} else if call.CallerChannel != "" && reason != ReasonCallerCancelled {
 			_ = c.ari.Hangup(ctx, call.CallerChannel, callerHangupReason(reason))
 		}
 		if call.DeviceChannel != "" {
@@ -1186,6 +1269,8 @@ func historyResult(call store.Call) (string, string) {
 		return "missed", "応答なし"
 	case ReasonPaused:
 		return "missed", "着信を停止中"
+	case ReasonAway:
+		return "missed", "応答不可時間"
 	case ReasonDeclined:
 		return "declined", "拒否"
 	case ReasonBusy:
@@ -1228,6 +1313,13 @@ func (c *Controller) Reconcile(ctx context.Context) {
 			}
 		}
 		now := time.Now()
+		if call.State == StateFallback {
+			// 案内音声・転送中だった発信側。着信の履歴は引き継ぐ前に残している
+			call.State, call.EndedAt = StateEnded, &now
+			_ = c.store.SaveCall(ctx, call)
+			c.log.Warn("orphaned fallback ended after restart", "call_id", call.ID)
+			continue
+		}
 		call.State = StateEnded
 		call.EndReason = ReasonServerError
 		call.EndedAt = &now
