@@ -229,7 +229,7 @@ func (c *Controller) forwardAnswered(f *fallback) {
 	}
 }
 
-// announce は発信者に応答して案内音声を1回流す。終わったら切る。
+// announce は発信者に応答して案内音声を1回流す。終わったら少し待って切る。
 func (c *Controller) announce(f *fallback) {
 	c.mu.Lock()
 	if c.fallbacks[f.id] != f {
@@ -298,9 +298,20 @@ func (c *Controller) onAnnouncementFinished(p ari.Playback) bool {
 	case p.State == "failed":
 		c.announcementFailed(f)
 	default:
-		c.endFallback(f, "normal")
+		c.hangupAfterTail(f)
 	}
 	return true
+}
+
+// hangupAfterTail は、最後の音声が相手に届くのを待ってから切る。待つ間に相手が切ったら、そこで終わる。
+func (c *Controller) hangupAfterTail(f *fallback) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.fallbacks[f.id] != f {
+		return
+	}
+	f.timer.Stop()
+	f.timer = time.AfterFunc(c.opts.AnnouncementTail, func() { c.endFallback(f, "normal") })
 }
 
 // onFallbackChannelGone は引き継いだ発信側・転送先のチャネルの切断（自分のチャネルでなければ false）。

@@ -21,6 +21,7 @@ func newFallbackFixture(t *testing.T, s store.AnswerSettings) *fixture {
 	o.AnnouncementMedia = func(id string) string { return "sound:guide-" + id }
 	o.ForwardEndpoint = func(ext, number string) string { return "PJSIP/" + number + "@up-" + ext }
 	o.AnnouncementDelay = time.Millisecond
+	o.AnnouncementTail = time.Millisecond
 	if _, err := f.store.UpsertDiscordUser(ctx, store.User{ID: "u-1", DiscordID: "d1"}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
@@ -142,6 +143,29 @@ func TestCallerHangupStopsAnnouncementAndCancelHasNone(t *testing.T) {
 	if f.ari.has("answer c-2") {
 		t.Fatal("cancelled call was answered")
 	}
+}
+
+// 最後の音声が届く前に切らないよう、再生が終わってから間を置いて切る
+func TestHangupWaitsAfterAnnouncement(t *testing.T) {
+	f := newFallbackFixture(t, store.AnswerSettings{NoAnswer: announce})
+	const tail = 200 * time.Millisecond
+	f.ctrl.opts.AnnouncementTail = tail
+	f.ctrl.onTimeout(f.incoming("c-1"))
+	f.op("play c-1")
+	start := time.Now()
+	f.finished("done", "play c-1")
+	f.op("hangup c-1 normal")
+	if d := time.Since(start); d < tail {
+		t.Fatalf("hung up after %v", d)
+	}
+	f.idle()
+	// 待つ間に相手が切ったら、待たずに終わる
+	f.ctrl.opts.AnnouncementTail = time.Hour
+	f.ctrl.onTimeout(f.incoming("c-2"))
+	f.op("play c-2")
+	f.finished("done", "play c-2")
+	f.gone("c-2", 16)
+	f.idle()
 }
 
 func TestBrokenAnnouncementFallsBackToDefault(t *testing.T) {

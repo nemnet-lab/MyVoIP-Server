@@ -98,6 +98,8 @@ type Options struct {
 	// ForwardTimeout は転送先を呼び出す時間、AnnouncementDelay は応答してから案内音声を流すまでの間
 	ForwardTimeout    time.Duration
 	AnnouncementDelay time.Duration
+	// AnnouncementTail は案内音声の再生が終わってから切るまでの間（最後の音声が相手に届く前に切らない）
+	AnnouncementTail time.Duration
 	// Now は応答不可時間の判定に使う現在時刻（試験で差し替える）
 	Now func() time.Time
 }
@@ -227,6 +229,9 @@ func New(st store.Store, a ARI, p Pusher, log *slog.Logger, opts Options) *Contr
 	}
 	if opts.ForwardTimeout == 0 {
 		opts.ForwardTimeout = 30 * time.Second
+	}
+	if opts.AnnouncementTail == 0 {
+		opts.AnnouncementTail = time.Second
 	}
 	if opts.AnnouncementDelay == 0 {
 		opts.AnnouncementDelay = 700 * time.Millisecond
