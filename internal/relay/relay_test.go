@@ -50,6 +50,34 @@ func TestRenderRelayConfig(t *testing.T) {
 	}
 }
 
+func TestRenderIPv6ForMobiles(t *testing.T) {
+	box, _ := secret.NewBox(secret.NewKey())
+	exts := []store.Extension{{Number: "9002", SIPUsername: "9002", SIPPasswordEnc: box.Seal("x"), MobilePasswordEnc: box.Seal("y")}}
+	opts := Options{UpstreamHost: "192.0.2.10", UpstreamPort: 5060, SIPPort: 5070}
+
+	// 既定では IPv6 の設定を書かない
+	out, _ := Render(exts, box, opts)
+	if strings.Contains(out, "udp6") || strings.Contains(out, "rtp_ipv6") || !strings.Contains(out, "[9002]\ntype=endpoint\ntransport=transport-udp\ncontext=from-mobile") {
+		t.Fatalf("unexpected IPv6 settings:\n%s", out)
+	}
+
+	opts.IPv6 = true
+	out, skipped := Render(exts, box, opts)
+	if len(skipped) > 0 {
+		t.Fatal(skipped)
+	}
+	for _, want := range []string{
+		"[transport-udp6]\ntype=transport\nprotocol=udp\nbind=[::]:5070\n",
+		"[9002]\ntype=endpoint\nrtp_ipv6=yes\ncontext=from-mobile\n",
+		// PBX 側は IPv4 のまま
+		"[myvoip-up-9002]\ntype=endpoint\ntransport=transport-udp\ncontext=from-pbx\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in\n%s", want, out)
+		}
+	}
+}
+
 func TestRenderSkipsOnlyBrokenExtensions(t *testing.T) {
 	box, _ := secret.NewBox(secret.NewKey())
 	good := store.Extension{Number: "9002", SIPUsername: "9002", SIPPasswordEnc: box.Seal("x"), MobilePasswordEnc: box.Seal("y")}

@@ -32,10 +32,16 @@ func Hash(value string) string {
 const codeAlphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
 
 // NewEnrollmentCode は8文字の登録コードを作る（表示は XXXX-XXXX）。
-func NewEnrollmentCode() string {
+func NewEnrollmentCode() string { return newCode(8) }
+
+// NewReusableEnrollmentCode は何度でも使える登録コードを作る。
+// 期限がなく、推測を試みる時間が長いので、通常より長い20文字にする。
+func NewReusableEnrollmentCode() string { return newCode(20) }
+
+func newCode(length int) string {
 	var sb strings.Builder
 	max := big.NewInt(int64(len(codeAlphabet)))
-	for i := 0; i < 8; i++ {
+	for i := 0; i < length; i++ {
 		n, err := rand.Int(rand.Reader, max)
 		if err != nil {
 			panic(err)
@@ -47,10 +53,14 @@ func NewEnrollmentCode() string {
 
 // FormatCode は 4 文字ごとにハイフンを入れる。
 func FormatCode(code string) string {
-	if len(code) != 8 {
-		return code
+	var sb strings.Builder
+	for i, r := range code {
+		if i > 0 && i%4 == 0 {
+			sb.WriteByte('-')
+		}
+		sb.WriteRune(r)
 	}
-	return code[:4] + "-" + code[4:]
+	return sb.String()
 }
 
 // NormalizeCode はアプリと同じく空白・ハイフンを除いて大文字にする。

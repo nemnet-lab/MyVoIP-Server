@@ -185,6 +185,9 @@ func serve(log *slog.Logger) error {
 			"guild_restricted", cfg.Web.DiscordGuildID != "", "admins", len(cfg.Web.AdminIDs))
 	}
 
+	if cfg.ReusableEnrollment {
+		log.Warn("reusable enrollment codes are enabled; use this only for the App Review environment")
+	}
 	apiServer := api.New(db, controller, box, api.Config{
 		SIPDomain:       cfg.SIPDomain,
 		SIPProxyHost:    cfg.SIPProxyHost,
@@ -197,7 +200,10 @@ func serve(log *slog.Logger) error {
 		RingTimeout:     cfg.RingTimeout,
 		AllowedClients:  cfg.AllowedClients,
 		Relay:           cfg.RelayEnabled,
-		Web:             webHandler,
+
+		ReusableEnrollment: cfg.ReusableEnrollment,
+
+		Web: webHandler,
 	}, log)
 	httpServer := &http.Server{
 		Addr:              cfg.Listen,
@@ -226,6 +232,8 @@ func relayOptions(cfg config.Config) relay.Options {
 		UpstreamPort:   cfg.UpstreamSIPPort,
 		AllowedClients: cfg.AllowedClients,
 		SRTP:           cfg.SIPSRTP,
+		IPv6:           cfg.RelayIPv6,
+		SIPPort:        cfg.RelaySIPPort,
 	}
 }
 
@@ -465,6 +473,7 @@ func extensionCmd(args []string) error {
 func enrollCode(args []string) error {
 	fs := flag.NewFlagSet("enroll-code", flag.ExitOnError)
 	extension := fs.String("extension", "", "内線番号")
+	reusable := fs.Bool("reusable", false, "期限がなく、何度でも使えるコードを発行する（App Store の審査用の環境だけ）")
 	_ = fs.Parse(args)
 	if *extension == "" {
 		return errors.New("--extension is required")
@@ -474,16 +483,28 @@ func enrollCode(args []string) error {
 		return err
 	}
 	defer db.Close()
+	if *reusable && !cfg.ReusableEnrollment {
+		return errors.New("--reusable を使うには MYVOIP_REUSABLE_ENROLLMENT_CODES=true が必要です（App Store の審査用の環境だけで使ってください）")
+	}
 	if _, err := db.GetExtension(ctx, *extension); err != nil {
 		return fmt.Errorf("内線 %s は未登録です。先に extension set を実行してください", *extension)
 	}
 	code := secret.NewEnrollmentCode()
 	expires := time.Now().Add(cfg.EnrollmentCodeTTL)
-	if err := db.CreateEnrollmentCode(ctx, store.EnrollmentCode{CodeHash: secret.Hash(code), Extension: *extension, ExpiresAt: expires}); err != nil {
+	if *reusable {
+		code = secret.NewReusableEnrollmentCode()
+		expires = time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC)
+	}
+	if err := db.CreateEnrollmentCode(ctx, store.EnrollmentCode{CodeHash: secret.Hash(code), Extension: *extension, ExpiresAt: expires, Reusable: *reusable}); err != nil {
 		return err
 	}
 	link := cfg.PublicURL + "/enroll?code=" + code
-	fmt.Printf("内線 %s の登録コードを発行しました（%s まで・1回限り）\n\n", *extension, expires.Local().Format("15:04"))
+	if *reusable {
+		fmt.Printf("内線 %s の登録コードを発行しました（無期限・何度でも使えます）\n", *extension)
+		fmt.Printf("この内線の、以前の無期限のコードは使えなくなりました。コードを知っている人は誰でも登録できるので、扱いに注意してください。\n\n")
+	} else {
+		fmt.Printf("内線 %s の登録コードを発行しました（%s まで・1回限り）\n\n", *extension, expires.Local().Format("15:04"))
+	}
 	fmt.Printf("  設定URL : %s\n", cfg.PublicURL)
 	fmt.Printf("  登録コード: %s\n\n", secret.FormatCode(code))
 	fmt.Println("アプリの「QRコードを読み取る」で次の QR を読み取ることもできます（SIP パスワードは含みません）:")

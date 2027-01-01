@@ -36,6 +36,8 @@ type Config struct {
 	// AllowedClients は API に接続できるクライアントのアドレス帯。空なら制限しない
 	//（例: Tailnet だけに絞るなら 100.64.0.0/10）。ループバックは常に許可する
 	AllowedClients []netip.Prefix
+	// ReusableEnrollment は、何度でも使える登録コードを受け付ける（App Store の審査用の環境だけ）
+	ReusableEnrollment bool
 	// Web は Web 管理画面（/v1/ 以外の経路）。nil なら載せない
 	Web http.Handler
 }
@@ -244,7 +246,7 @@ func (s *Server) enroll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	code, err := s.store.ConsumeEnrollmentCode(ctx, secret.Hash(secret.NormalizeCode(req.Code)), time.Now())
+	code, err := s.store.ConsumeEnrollmentCode(ctx, secret.Hash(secret.NormalizeCode(req.Code)), s.cfg.ReusableEnrollment, time.Now())
 	switch {
 	case errors.Is(err, store.ErrNotFound), errors.Is(err, store.ErrExpired):
 		s.limiter.fail(ip)

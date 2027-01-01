@@ -108,8 +108,11 @@ type EnrollmentCode struct {
 	CodeHash  string
 	Extension string
 	ExpiresAt time.Time
+	// UsedAt は使った時刻（Reusable なら最後に使った時刻）
 	UsedAt    *time.Time
 	CreatedAt time.Time
+	// Reusable は何度でも使えるコード（App Store の審査用）
+	Reusable bool
 }
 
 type Device struct {
@@ -182,9 +185,11 @@ type Store interface {
 	GetExtension(ctx context.Context, number string) (Extension, error)
 	ListExtensions(ctx context.Context) ([]Extension, error)
 
+	// CreateEnrollmentCode はコードを保存する。Reusable なら、同じ内線の以前の Reusable なコードを無効にする。
 	CreateEnrollmentCode(ctx context.Context, c EnrollmentCode) error
 	// ConsumeEnrollmentCode は有効なコードを原子的に使用済みにする。
-	ConsumeEnrollmentCode(ctx context.Context, codeHash string, now time.Time) (EnrollmentCode, error)
+	// Reusable なコードは何度でも使えるが、allowReusable が false なら存在しないものとして扱う（ErrNotFound）。
+	ConsumeEnrollmentCode(ctx context.Context, codeHash string, allowReusable bool, now time.Time) (EnrollmentCode, error)
 
 	// CreateDevice は同じ内線の既存端末を失効させてから新端末を登録する（F-05）。
 	CreateDevice(ctx context.Context, d Device, now time.Time) error

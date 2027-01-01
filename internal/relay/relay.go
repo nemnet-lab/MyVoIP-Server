@@ -72,6 +72,9 @@ type Options struct {
 	UserPBX map[string]Upstream
 	// AllowedClients は iPhone 用エンドポイントに SIP で接続できるアドレス帯（空なら制限しない）
 	AllowedClients []netip.Prefix
+	// IPv6 は iPhone からの SIP と音声を IPv6 でも受け付けるか。待ち受けるポートは SIPPort
+	IPv6    bool
+	SIPPort int
 	// SRTP は optional / mandatory / disabled（mandatory のときだけ iPhone 側を sdes にする）
 	SRTP string
 	// MOH は書き出した保留音の ID（ここにある保留音だけを内線に割り当てる）
@@ -145,6 +148,10 @@ func Render(exts []store.Extension, box *secret.Box, opts Options) (content stri
 	sort.Slice(exts, func(i, j int) bool { return exts[i].Number < exts[j].Number })
 	var b strings.Builder
 	b.WriteString("; MyVoIP-Server が生成する設定です。手で編集しないでください（extension set や relay sync で上書きされます）。\n")
+	if opts.IPv6 {
+		// IPv4 の transport-udp は pjsip.conf にある。IPv6 の待ち受けは分けて作る
+		fmt.Fprintf(&b, "\n[transport-udp6]\ntype=transport\nprotocol=udp\nbind=[::]:%d\n", opts.SIPPort)
+	}
 	for _, e := range exts {
 		if err := renderExtension(&b, e, box, opts); err != nil {
 			skipped = append(skipped, fmt.Sprintf("extension %s: %v", e.Number, err))
@@ -222,10 +229,16 @@ func renderExtension(out *strings.Builder, e store.Extension, box *secret.Box, o
 	}
 	// アプリが通話中に強制終了されるなどして BYE が届かなかったときに、PBX 側の通話を残さないよう、
 	// 音声が届かなくなった通話を切る（保留中は対象外。ミュート中もアプリは無音を送り続ける）
-	fmt.Fprintf(&b, "[%s]\ntype=endpoint\ntransport=transport-udp\ncontext=from-mobile\ndisallow=all\nallow=alaw,ulaw\n"+
+	transport := "transport=transport-udp\n"
+	if opts.IPv6 {
+		// 待ち受けを固定すると、IPv6 で登録した iPhone を呼び出せない。宛先のアドレスに合う方を Asterisk に選ばせる。
+		// rtp_ipv6 を付けても、SDP のアドレスは SIP を送る待ち受け（IPv4 か IPv6）のものに置き換わる
+		transport = "rtp_ipv6=yes\n"
+	}
+	fmt.Fprintf(&b, "[%s]\ntype=endpoint\n%scontext=from-mobile\ndisallow=all\nallow=alaw,ulaw\n"+
 		"auth=%s\naors=%s\ndirect_media=no\nrtp_symmetric=yes\nforce_rport=yes\nrewrite_contact=yes\n"+
 		"dtmf_mode=rfc4733\nmedia_encryption=%s\nrtp_timeout=%d\nset_var=MYVOIP_EXT=%s\n",
-		e.Number, e.Number, e.Number, encryption, mobileRTPTimeout, e.Number)
+		e.Number, transport, e.Number, e.Number, encryption, mobileRTPTimeout, e.Number)
 	// iPhone が保留したとき、相手（PBX 側）に流す保留音。iPhone 用のエンドポイントにだけ付ける
 	//（保留した側のエンドポイントの moh_suggest が、相手のチャネルの保留音のクラスになる）
 	if e.MOHFileID != "" && opts.MOH[e.MOHFileID] {
