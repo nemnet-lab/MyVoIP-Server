@@ -171,7 +171,7 @@ func serve(log *slog.Logger) error {
 			asterisk = func(ctx context.Context) astver.Status { return checker.Status(ctx, ariClient) }
 		}
 		webServer, err := web.New(db, box, web.Config{
-			Asterisk:  asterisk,
+			Asterisk: asterisk, Environment: cfg.Environment,
 			PublicURL: cfg.PublicURL, EnrollmentCodeTTL: cfg.EnrollmentCodeTTL, Relay: cfg.RelayEnabled, Web: cfg.Web,
 			EndpointState: func(ctx context.Context, resource string) (string, error) {
 				return ariClient.EndpointState(ctx, "PJSIP", resource)

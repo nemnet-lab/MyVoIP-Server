@@ -53,6 +53,8 @@ type Config struct {
 	// Relay は中継モード（iPhone を削除したら中継用のパスワードを作り直し、設定を反映する）
 	Relay bool
 	Web   config.WebConfig
+	// Environment は本番以外で画面に出す環境の名前（本番は空）
+	Environment string
 	// EndpointState は中継用 Asterisk の PJSIP エンドポイントの状態（online / offline）を返す。
 	// 利用者の PBX に届いているかの表示に使う（nil なら表示しない）
 	EndpointState func(ctx context.Context, resource string) (string, error)
@@ -197,6 +199,9 @@ func securityHeaders(next http.Handler) http.Handler {
 // --- 画面の描画
 
 type page struct {
+	// Environment は本番以外で画面に出す環境の名前（render が入れる）
+	Environment string
+
 	Title   string
 	User    *store.User
 	IsAdmin bool
@@ -210,6 +215,7 @@ type page struct {
 }
 
 func (s *Server) render(w http.ResponseWriter, status int, name string, p page) {
+	p.Environment = s.cfg.Environment
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
 	if err := s.pages[name].ExecuteTemplate(w, "layout", p); err != nil {

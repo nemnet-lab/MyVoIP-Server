@@ -44,6 +44,20 @@ body {
   line-height: 1.6;
 }
 
+/* 本番以外の目印。スクロールしても見えるよう上に固定する */
+.env-bar {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0 12px;
+  padding: 6px 16px;
+  background: #7c3aed;
+  color: #ffffff;
+}
+
 .top {
   display: flex;
   flex-wrap: wrap;

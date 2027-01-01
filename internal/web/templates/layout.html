@@ -4,12 +4,14 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
-<title>{{.Title}} - MyVoIP</title>
+<title>{{with .Environment}}【{{.}}】{{end}}{{.Title}} - MyVoIP</title>
+<link rel="icon" type="image/svg+xml" href="/static/{{if .Environment}}icon-dev.svg{{else}}icon.svg{{end}}">
 <link rel="stylesheet" href="/static/app.css">
 <script src="/static/app.js" defer></script>
 </head>
 <body>
-<header class="top">
+{{with .Environment}}<div class="env-bar"><strong>{{.}}</strong><span>本番の MyVoIP ではありません</span></div>
+{{end}}<header class="top">
   <a class="brand" href="/">MyVoIP</a>
   {{if .User}}
   <nav>

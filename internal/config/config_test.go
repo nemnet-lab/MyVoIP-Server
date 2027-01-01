@@ -90,3 +90,16 @@ func TestRelayWithoutDefaultPBX(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// 環境の名前は反映元のブランチ名からも決まり、指定がなければ本番とみなす
+func TestEnvironmentName(t *testing.T) {
+	base(t)
+	for value, want := range map[string]string{
+		"": "", "main": "", "production": "", "develop": "開発環境", "Development": "開発環境", "検証環境": "検証環境",
+	} {
+		t.Setenv("MYVOIP_ENVIRONMENT", value)
+		if c, err := Load(false); err != nil || c.Environment != want {
+			t.Fatalf("%q: %q %v", value, c.Environment, err)
+		}
+	}
+}
