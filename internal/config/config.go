@@ -55,6 +55,13 @@ type Config struct {
 	// 管理コマンドで登録した内線と、PBX を設定していない利用者の内線の登録先。利用者が自分の PBX を設定するなら空でもよい
 	UpstreamSIPHost string
 	UpstreamSIPPort int
+	// RelayIPv6 は、iPhone からの SIP と音声を IPv6 でも受け付けるか（RELAY_IPV6）
+	RelayIPv6 bool
+	// RelaySIPPort は中継用 Asterisk の SIP の待ち受けポート（RELAY_SIP_PORT）
+	RelaySIPPort int
+	// ReusableEnrollment は、何度でも使える登録コードを許すか（MYVOIP_REUSABLE_ENROLLMENT_CODES）。
+	// App Store の審査用の環境だけで使う
+	ReusableEnrollment bool
 	// APNSEndpoint は APNs の送信先の上書き（試験用。通常は空）
 	APNSEndpoint string
 	// AllowedClients は API に接続できるクライアントのアドレス帯（MYVOIP_ALLOWED_CLIENT_CIDRS）
@@ -173,6 +180,9 @@ func Load(requireRuntime bool) (Config, error) {
 		RelayConfigDir:      env("RELAY_CONFIG_DIR", "/srv/asterisk-myvoip"),
 		UpstreamSIPHost:     env("UPSTREAM_SIP_HOST", ""),
 		UpstreamSIPPort:     envInt("UPSTREAM_SIP_PORT", 5060),
+		RelayIPv6:           strings.EqualFold(env("RELAY_IPV6", "false"), "true"),
+		RelaySIPPort:        envInt("RELAY_SIP_PORT", 5060),
+		ReusableEnrollment:  strings.EqualFold(env("MYVOIP_REUSABLE_ENROLLMENT_CODES", "false"), "true"),
 		APNSEndpoint:        strings.TrimRight(env("APNS_ENDPOINT", ""), "/"),
 		Environment:         environmentName(env("MYVOIP_ENVIRONMENT", "")),
 	}
@@ -233,6 +243,16 @@ func Load(requireRuntime bool) (Config, error) {
 	case "optional", "mandatory", "disabled":
 	default:
 		errs = append(errs, "SIP_SRTP must be optional, mandatory or disabled")
+	}
+	if c.RelayIPv6 && !c.RelayEnabled {
+		errs = append(errs, "RELAY_IPV6 requires RELAY_ENABLED=true")
+	}
+	if c.RelaySIPPort < 1 || c.RelaySIPPort > 65535 {
+		errs = append(errs, "RELAY_SIP_PORT must be between 1 and 65535")
+	}
+	// 利用者がいる環境で誤って有効にしないよう、Web 管理画面とは同時に使えないようにする
+	if c.ReusableEnrollment && c.Web.Enabled {
+		errs = append(errs, "MYVOIP_REUSABLE_ENROLLMENT_CODES cannot be used together with the web console (DISCORD_CLIENT_ID)")
 	}
 	if c.RelayEnabled {
 		if c.SIPTransport != "udp" {

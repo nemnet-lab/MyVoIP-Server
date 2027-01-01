@@ -108,19 +108,26 @@ func sortExtensions(list []Extension) {
 func (m *Memory) CreateEnrollmentCode(_ context.Context, c EnrollmentCode) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if c.Reusable {
+		for hash, old := range m.codes {
+			if old.Reusable && old.Extension == c.Extension {
+				delete(m.codes, hash)
+			}
+		}
+	}
 	c.CreatedAt = time.Now()
 	m.codes[c.CodeHash] = c
 	return nil
 }
 
-func (m *Memory) ConsumeEnrollmentCode(_ context.Context, codeHash string, now time.Time) (EnrollmentCode, error) {
+func (m *Memory) ConsumeEnrollmentCode(_ context.Context, codeHash string, allowReusable bool, now time.Time) (EnrollmentCode, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	c, ok := m.codes[codeHash]
 	switch {
-	case !ok:
-		return c, ErrNotFound
-	case c.UsedAt != nil:
+	case !ok, c.Reusable && !allowReusable:
+		return EnrollmentCode{}, ErrNotFound
+	case c.UsedAt != nil && !c.Reusable:
 		return c, ErrUsed
 	case !c.ExpiresAt.After(now):
 		return c, ErrExpired

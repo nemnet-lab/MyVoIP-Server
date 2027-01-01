@@ -156,17 +156,30 @@ func (p *Postgres) ListExtensions(ctx context.Context) ([]Extension, error) {
 // --- enrollment
 
 func (p *Postgres) CreateEnrollmentCode(ctx context.Context, c EnrollmentCode) error {
-	_, err := p.pool.Exec(ctx, `INSERT INTO enrollment_codes(code_hash, extension, expires_at) VALUES ($1,$2,$3)`, c.CodeHash, c.Extension, c.ExpiresAt)
-	return err
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	if c.Reusable {
+		if _, err := tx.Exec(ctx, `DELETE FROM enrollment_codes WHERE extension=$1 AND reusable`, c.Extension); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO enrollment_codes(code_hash, extension, expires_at, reusable) VALUES ($1,$2,$3,$4)`,
+		c.CodeHash, c.Extension, c.ExpiresAt, c.Reusable); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
-func (p *Postgres) ConsumeEnrollmentCode(ctx context.Context, codeHash string, now time.Time) (EnrollmentCode, error) {
+func (p *Postgres) ConsumeEnrollmentCode(ctx context.Context, codeHash string, allowReusable bool, now time.Time) (EnrollmentCode, error) {
 	var c EnrollmentCode
 	err := p.pool.QueryRow(ctx, `
 		UPDATE enrollment_codes SET used_at=$2
-		WHERE code_hash=$1 AND used_at IS NULL AND expires_at > $2
-		RETURNING code_hash, extension, expires_at, used_at, created_at`, codeHash, now).
-		Scan(&c.CodeHash, &c.Extension, &c.ExpiresAt, &c.UsedAt, &c.CreatedAt)
+		WHERE code_hash=$1 AND expires_at > $2 AND CASE WHEN reusable THEN $3 ELSE used_at IS NULL END
+		RETURNING code_hash, extension, expires_at, used_at, created_at, reusable`, codeHash, now, allowReusable).
+		Scan(&c.CodeHash, &c.Extension, &c.ExpiresAt, &c.UsedAt, &c.CreatedAt, &c.Reusable)
 	if err == nil {
 		return c, nil
 	}
@@ -176,14 +189,18 @@ func (p *Postgres) ConsumeEnrollmentCode(ctx context.Context, codeHash string, n
 	// 失敗理由を区別する
 	var used *time.Time
 	var expires time.Time
-	err = p.pool.QueryRow(ctx, `SELECT used_at, expires_at FROM enrollment_codes WHERE code_hash=$1`, codeHash).Scan(&used, &expires)
+	var reusable bool
+	err = p.pool.QueryRow(ctx, `SELECT used_at, expires_at, reusable FROM enrollment_codes WHERE code_hash=$1`, codeHash).Scan(&used, &expires, &reusable)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return c, ErrNotFound
 	}
 	if err != nil {
 		return c, err
 	}
-	if used != nil {
+	if reusable && !allowReusable {
+		return c, ErrNotFound
+	}
+	if used != nil && !reusable {
 		return c, ErrUsed
 	}
 	return c, ErrExpired

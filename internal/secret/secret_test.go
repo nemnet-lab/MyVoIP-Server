@@ -41,6 +41,9 @@ func TestEnrollmentCode(t *testing.T) {
 	if len(code) != 8 || strings.ContainsAny(code, "01OIL") {
 		t.Fatalf("bad code %q", code)
 	}
+	if long := NewReusableEnrollmentCode(); len(long) != 20 || len(FormatCode(long)) != 24 || NormalizeCode(FormatCode(long)) != long {
+		t.Fatalf("reusable code %q", long)
+	}
 	if NormalizeCode(" "+strings.ToLower(FormatCode(code))+" ") != code {
 		t.Fatal("normalize mismatch")
 	}

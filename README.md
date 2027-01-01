@@ -179,6 +179,31 @@ docker compose exec myvoip myvoip-server enroll-code --extension 201
 | `--endpoint` | SIP ユーザー名 | 端末へ発呼する PJSIP エンドポイント名 |
 | `--ring-timeout` | 30 | 呼出秒数（15〜60） |
 
+### App Store の審査用の環境
+
+審査員は VPN に入れないため、審査専用のサーバーをインターネットに公開して用意します。**利用者がいる環境とは別のホストに作り、データベース・`.env`・鍵を使い回さないでください。** Tailnet にも参加させません。
+
+| 設定 | 値 | 理由 |
+|---|---|---|
+| `MYVOIP_REUSABLE_ENROLLMENT_CODES` | `true` | 無期限で何度でも使える登録コードを発行できるようにする |
+| `DISCORD_CLIENT_ID` | 空 | Web 管理画面は使わない。設定したままだと、上の設定とあわせて起動エラーになる |
+| `MYVOIP_TLS` / `MYVOIP_PUBLIC_URL` | `files` / `https://…` | 公的な認証局の証明書を使う |
+| `SIP_DOMAIN` | ホスト名 | IPv4（A）と IPv6（AAAA）の両方を DNS に登録する |
+| `RELAY_IPV6` | `true` | App Store の審査では、IPv6 だけのネットワークでも動くことが求められる（Guideline 2.5.5） |
+| `MYVOIP_ALLOWED_CLIENT_CIDRS` | 空 | 審査員の接続元は決まっていない |
+| `UPSTREAM_SIP_HOST` | 審査専用の PBX | 外線をつながない。公開したサーバーを不正な発信に使われないようにする |
+
+```bash
+docker compose exec -it myvoip myvoip-server extension set --number 201 --display-name "Review 1"
+docker compose exec myvoip myvoip-server enroll-code --extension 201 --reusable
+```
+
+- コードは20文字です。同じ内線で作り直すと、前の無期限のコードは使えなくなります。登録済みの iPhone も止めるときは `revoke-device` を実行します。
+- 1つの内線で使える iPhone は1台です。同じコードで別の iPhone を登録すると、前の iPhone は使えなくなります。
+- APNs の鍵は、利用者がいる環境とは分けます。アプリの Bundle ID に限定した鍵（Topic Specific）を作り、`net.nemnet-lab.myvoip` と `net.nemnet-lab.myvoip.voip` の両方のトピックを許可します。
+- インターネットに公開するのは、HTTPS・SIP（UDP）・RTP だけにします。SIP は暗号化されないので、実在の個人情報を登録しないでください。
+- `RELAY_IPV6` を変えたら、`docker compose up -d myvoip` のあとで `docker compose restart asterisk` を実行し、`docker compose exec asterisk asterisk -rx "pjsip show transports"` に `transport-udp6` があることを確かめます。IPv6 だけのネットワークにつないだ iPhone で、発信・着信・音声も確かめてください。
+
 ### Web 管理画面（Discord でログイン）
 
 このサーバー（Apple の VoIP Push の証明書を持つサーバー）を複数の人で共用し、**利用者はそれぞれ自分の MikoPBX・Asterisk を持つ**構成のための画面です。利用者は自分で PBX の接続先を設定し、iPhone を作成して登録コードを発行します。中継用 Asterisk は、iPhone ごとの内線として、その利用者の PBX に登録します。

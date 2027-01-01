@@ -91,6 +91,32 @@ func TestRelayWithoutDefaultPBX(t *testing.T) {
 	}
 }
 
+func TestReviewEnvironmentSettings(t *testing.T) {
+	base(t)
+	c, err := Load(false)
+	if err != nil || c.ReusableEnrollment || c.RelayIPv6 {
+		t.Fatalf("must be off by default: %v %+v", err, c)
+	}
+	t.Setenv("RELAY_IPV6", "true")
+	if _, err := Load(false); err == nil {
+		t.Fatal("RELAY_IPV6 without relay mode accepted")
+	}
+	t.Setenv("RELAY_ENABLED", "true")
+	t.Setenv("RELAY_SIP_PORT", "5070")
+	t.Setenv("MYVOIP_REUSABLE_ENROLLMENT_CODES", "true")
+	c, err = Load(false)
+	if err != nil || !c.ReusableEnrollment || !c.RelayIPv6 || c.RelaySIPPort != 5070 {
+		t.Fatalf("%v %+v", err, c)
+	}
+	// 利用者がいる環境（Web 管理画面）では、使い回せる登録コードを有効にできない
+	t.Setenv("DISCORD_CLIENT_ID", "id")
+	t.Setenv("DISCORD_CLIENT_SECRET", "secret")
+	t.Setenv("MYVOIP_ADMIN_DISCORD_IDS", "111")
+	if _, err := Load(false); err == nil {
+		t.Fatal("reusable codes accepted together with the web console")
+	}
+}
+
 // 環境の名前は反映元のブランチ名からも決まり、指定がなければ本番とみなす
 func TestEnvironmentName(t *testing.T) {
 	base(t)

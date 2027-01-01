@@ -20,7 +20,7 @@ iPhone アプリ（MyVoIP）と着信制御サービスの間の API。サーバ
 {"code": "12345678", "device_name": "iPhone", "platform": "ios", "app_version": "0.1.0", "push_environment": "sandbox"}
 ```
 
-- `code`：10分・1回限りの登録コード（大文字英数字、アプリが空白・ハイフンを除去済み）。試行はレート制限する。
+- `code`：10分・1回限りの登録コード（大文字英数字、アプリが空白・ハイフンを除去済み）。試行はレート制限する。App Store の審査用の環境だけは、無期限で何度でも使えるコードを発行できる（`MYVOIP_REUSABLE_ENROLLMENT_CODES`）。要求と応答の形は同じ。
 - `push_environment`：`sandbox` / `production`。このトークンの送信先 APNs 環境（01 §7-5）。
 - 同じ内線に既存端末があれば、その資格情報と Push 紐付けを失効させる（F-05）。
 

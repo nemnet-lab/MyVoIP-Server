@@ -49,7 +49,9 @@ type env struct {
 	box   *secret.Box
 }
 
-func newEnv(t *testing.T) *env {
+func newEnv(t *testing.T) *env { return newEnvWith(t, func(*Config) {}) }
+
+func newEnvWith(t *testing.T, configure func(*Config)) *env {
 	t.Helper()
 	st := store.NewMemory()
 	box, err := secret.NewBox("MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=")
@@ -58,10 +60,12 @@ func newEnv(t *testing.T) *env {
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	ctrl := calls.New(st, nopARI{}, nopPusher{}, logger, calls.Options{})
-	s := New(st, ctrl, box, Config{
+	cfg := Config{
 		SIPDomain: "pbx.example.jp", SIPProxyPort: 5060, SIPTransport: "udp", SIPSRTP: "optional", BundleID: "net.nemnet-lab.myvoip",
 		AccessTokenTTL: time.Hour, RefreshTokenTTL: 24 * time.Hour, RingTimeout: 30 * time.Second,
-	}, logger)
+	}
+	configure(&cfg)
+	s := New(st, ctrl, box, cfg, logger)
 	_ = st.UpsertExtension(context.Background(), store.Extension{
 		Number: "201", DisplayName: "受付", SIPUsername: "201", SIPAuthUsername: "201",
 		SIPPasswordEnc: box.Seal("sip-secret"), Endpoint: "201", RingTimeoutSeconds: 30,
@@ -134,6 +138,62 @@ func TestEnrollReturnsSIPSettingsAndCodeIsSingleUse(t *testing.T) {
 	resp, _ = e.do("POST", "/v1/enroll", "", map[string]any{"code": "WRONG123", "push_environment": "sandbox"})
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("wrong code should be 401, got %d", resp.StatusCode)
+	}
+}
+
+func TestReusableCode(t *testing.T) {
+	never := time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC)
+	create := func(e *env) string {
+		code := secret.NewReusableEnrollmentCode()
+		if err := e.store.CreateEnrollmentCode(context.Background(), store.EnrollmentCode{
+			CodeHash: secret.Hash(code), Extension: "201", ExpiresAt: never, Reusable: true}); err != nil {
+			t.Fatal(err)
+		}
+		return code
+	}
+	enroll := func(e *env, code string) (int, map[string]any) {
+		resp, out := e.do("POST", "/v1/enroll", "", map[string]any{"code": secret.FormatCode(code), "device_name": "iPhone", "push_environment": "production"})
+		return resp.StatusCode, out
+	}
+
+	// 許可していない環境では、コードが DB にあっても使えない
+	e := newEnv(t)
+	if status, _ := enroll(e, create(e)); status != http.StatusUnauthorized {
+		t.Fatalf("reusable code must be refused by default, got %d", status)
+	}
+
+	e = newEnvWith(t, func(c *Config) { c.ReusableEnrollment = true })
+	code := create(e)
+	var tokens []string
+	for i := 0; i < 3; i++ {
+		status, out := enroll(e, code)
+		if status != http.StatusOK {
+			t.Fatalf("use %d: status %d", i+1, status)
+		}
+		tokens = append(tokens, out["access_token"].(string))
+	}
+	// 1つの内線で使える端末は1台のまま
+	if resp, _ := e.do("GET", "/v1/device/status", tokens[0], nil); resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("old device still works: %d", resp.StatusCode)
+	}
+	if resp, _ := e.do("GET", "/v1/device/status", tokens[2], nil); resp.StatusCode != http.StatusOK {
+		t.Fatalf("newest device does not work: %d", resp.StatusCode)
+	}
+	// 作り直すと、前のコードは使えない
+	next := create(e)
+	if status, _ := enroll(e, code); status != http.StatusUnauthorized {
+		t.Fatalf("replaced code still works: %d", status)
+	}
+	if status, _ := enroll(e, next); status != http.StatusOK {
+		t.Fatalf("new code: %d", status)
+	}
+	// 通常のコードは、この環境でも1回限り
+	single := e.code()
+	if status, _ := enroll(e, single); status != http.StatusOK {
+		t.Fatalf("single-use code: %d", status)
+	}
+	if status, _ := enroll(e, single); status != http.StatusConflict {
+		t.Fatalf("single-use code reused: %d", status)
 	}
 }
 
